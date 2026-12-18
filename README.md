@@ -62,5 +62,4 @@ vulnerability checks.
 
 ## License
 
-Not yet decided. Until a license file is added, no rights are
-granted beyond viewing this repository.
+MIT License. See [LICENSE](LICENSE).
