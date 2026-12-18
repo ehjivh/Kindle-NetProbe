@@ -1,0 +1,9 @@
+# Probe reports and exports contain real network data
+# (IP/MAC addresses, SSID). Never commit them.
+probe_*.txt
+netprobe_*.csv
+netprobe_*.json
+netprobe_*.md
+documents/
+*.zip
+*.bak/
