@@ -1,12 +1,11 @@
 --[[--
-Kindle NetProbe (Phase 0 probe build).
+Kindle NetProbe.
 
-Read-only inventory of the network information this device can
-provide, saved as a text report under documents/netprobe/ so it can
-be retrieved over USB. No settings are changed and no Wi-Fi
-credentials are read. The passive probe sends no network traffic;
-the active variant additionally pings the gateway and DNS server
-and runs one nslookup, only when explicitly chosen from the menu.
+LAN inventory from the Kindle itself: overview of the current
+network (SSID, IP, gateway, DNS, signal), devices observed in the
+ARP cache, and CSV / JSON / Markdown export to documents/netprobe/.
+The Phase 0 capability probe remains in the menu. No settings are
+changed and no Wi-Fi credentials are read.
 
 Self-update: menu item checks GitHub Releases of the public
 repository, downloads netprobe.koplugin.zip, verifies the extracted
@@ -29,6 +28,7 @@ local _ = require("gettext")
 -- iscremote lesson, 2026-12-17).
 local Probe = require("netprobe_probe")
 local Update = require("netprobe_update")
+local Core = require("netprobe_core")
 
 local VERSION = Probe.VERSION
 
@@ -59,8 +59,10 @@ local function make_runner()
         has_timeout = out:match("%S") ~= nil
     end
     return function(cmd)
+        local inner = cmd:gsub("'", "'\\''")
         local full = (has_timeout and "timeout 4 " or "")
-            .. cmd .. " 2>&1; echo; echo __NETPROBE_EXIT__:$?"
+            .. "sh -c '" .. inner .. "'"
+            .. " 2>&1; echo; echo __NETPROBE_EXIT__:$?"
         local ok2, p = pcall(io.popen, full)
         if not ok2 or not p then return nil, false end
         local out = p:read("*a") or ""
@@ -132,10 +134,18 @@ local function socket_info()
     -- are sent here.
     local ok3, udp = pcall(socket.udp)
     if ok3 and udp then
+        local okb, bres = pcall(udp.setsockname, udp, "*", 0)
+        parts[#parts + 1] = "udp bind="
+            .. (okb and tostring(bres) or "error")
         local ok4, res = pcall(udp.setoption, udp,
             "broadcast", true)
         parts[#parts + 1] = "udp broadcast option="
             .. (ok4 and tostring(res) or "error")
+        local ok5, mres = pcall(udp.setoption, udp,
+            "ip-add-membership",
+            { multiaddr = "224.0.0.251", interface = "*" })
+        parts[#parts + 1] = "udp multicast join="
+            .. (ok5 and tostring(mres) or "error")
         udp:close()
     else
         parts[#parts + 1] = "udp create=error"
@@ -449,11 +459,127 @@ function NetProbe:_apply_update_now(url)
     })
 end
 
+
+--------------------------------------------------------------------------
+-- Snapshot (v0.1: overview + ARP devices + export)
+--------------------------------------------------------------------------
+
+function NetProbe:collect_snapshot()
+    local run = make_runner()
+    local resolv = {}
+    for _, path in ipairs({ "/tmp/resolv.conf",
+        "/etc/resolv.conf", "/var/run/resolv.conf" }) do
+        resolv[path] = read_file(path)
+    end
+    return Core.build_snapshot{
+        ip_addr = run("ip addr"),
+        iw_link = run("iw wlan0 link"),
+        wpa_status = run("wpa_cli status"),
+        arp = read_file("/proc/net/arp"),
+        route = read_file("/proc/net/route"),
+        resolv = resolv,
+        lipc_state = run(
+            "lipc-get-prop -s com.lab126.wifid cmState"),
+        lipc_signal = run(
+            "lipc-get-prop -s com.lab126.wifid signalStrength"),
+        now_str = os.date("%Y-%m-%d %H:%M:%S %z"),
+    }
+end
+
+function NetProbe:show_snapshot()
+    UIManager:scheduleIn(0.2, function()
+        local ok, snapshot = pcall(self.collect_snapshot, self)
+        if not ok then
+            UIManager:show(InfoMessage:new{
+                text = "取得に失敗した。\n" .. tostring(snapshot),
+            })
+            return
+        end
+        local text = Core.export_markdown(snapshot, false)
+        local ok_tv, TextViewer = pcall(
+            require, "ui/widget/textviewer")
+        if ok_tv and TextViewer then
+            UIManager:show(TextViewer:new{
+                title = "NetProbe 概要と機器一覧",
+                text = text,
+                justified = false,
+                add_default_buttons = true,
+            })
+        else
+            UIManager:show(InfoMessage:new{ text = text })
+        end
+    end)
+end
+
+function NetProbe:export_snapshot(mask)
+    UIManager:scheduleIn(0.2, function()
+        local ok, snapshot = pcall(self.collect_snapshot, self)
+        if not ok then
+            UIManager:show(InfoMessage:new{
+                text = "取得に失敗した。\n" .. tostring(snapshot),
+            })
+            return
+        end
+        local dir = output_dir()
+        ensure_dir(dir)
+        local stamp = os.date("%Y%m%d-%H%M%S")
+            .. (mask and "_masked" or "")
+        local files = {
+            { name = "netprobe_" .. stamp .. ".csv",
+              body = Core.export_csv(snapshot, mask) },
+            { name = "netprobe_" .. stamp .. ".json",
+              body = Core.export_json(snapshot, mask) },
+            { name = "netprobe_" .. stamp .. ".md",
+              body = Core.export_markdown(snapshot, mask) },
+        }
+        local written = {}
+        for _, file in ipairs(files) do
+            local path = dir .. "/" .. file.name
+            local f = io.open(path, "wb")
+            if not f then
+                UIManager:show(InfoMessage:new{
+                    text = "保存できなかった: " .. path,
+                })
+                return
+            end
+            f:write(file.body)
+            f:close()
+            written[#written + 1] = file.name
+        end
+        logger.info("netprobe: exported", table.concat(written, ", "))
+        UIManager:show(InfoMessage:new{
+            text = string.format(
+                "エクスポート完了（機器 %d 件）\n%s\n\n"
+                .. "保存先: %s\n"
+                .. "IP・MAC・SSIDを含み得るため、そのまま"
+                .. "外部へ共有しないこと。",
+                #snapshot.devices,
+                table.concat(written, "\n"), dir),
+        })
+    end)
+end
+
 function NetProbe:addToMainMenu(menu_items)
     menu_items.netprobe = {
-        text = _("NetProbe プローブ"),
+        text = _("NetProbe"),
         sorting_hint = "more_tools",
         sub_item_table = {
+            {
+                text = _("概要と機器一覧"),
+                callback = function() self:show_snapshot() end,
+            },
+            {
+                text = _("エクスポート（CSV/JSON/Markdown）"),
+                callback = function()
+                    self:export_snapshot(false)
+                end,
+            },
+            {
+                text = _("マスク付きエクスポート"),
+                callback = function()
+                    self:export_snapshot(true)
+                end,
+            },
             {
                 text = _("プローブ実行（受動のみ）"),
                 callback = function() self:run_probe(false) end,
@@ -471,10 +597,11 @@ function NetProbe:addToMainMenu(menu_items)
                 callback = function()
                     UIManager:show(InfoMessage:new{
                         text = "Kindle NetProbe v" .. VERSION
-                            .. "（Phase 0 プローブ）\n"
-                            .. "この端末で取得できるネットワーク"
-                            .. "情報を読み取り専用で一覧化し、"
-                            .. "documents/netprobe/ へ保存する。\n"
+                            .. "\n"
+                            .. "接続中ネットワークの概要と観測"
+                            .. "できた機器を一覧化し、CSV/JSON/"
+                            .. "Markdownで documents/netprobe/ "
+                            .. "へ保存する。\n"
                             .. "設定変更なし、Wi-Fi資格情報は"
                             .. "読まない。",
                     })

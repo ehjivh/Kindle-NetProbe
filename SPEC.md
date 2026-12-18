@@ -2,7 +2,7 @@
 
 - 対象: Kindle Paperwhite（第7世代／PW3、FW 5.16.2.1.1、KOReader v2026.07.1）で実証し、他の KOReader 対応 Kindle でも壊れないこと
 - 形態: astroframe / iscremote とは独立した KOReader プラグイン `netprobe.koplugin`
-- 状態: D-01〜D-08 は提案既定値で決定（2026-12-18）。Phase 0 プローブ v0.0.1（`netprobe.koplugin`、手順は `README-PROBE.md`）を用意済みで、実機実行と結果回収が次の関門。リポジトリは public の `ehjivh/Kindle-NetProbe` を使う（2026-12-18決定）。プローブ結果やエクスポートなど実ネットワークのデータはリポジトリへ入れない
+- 状態: D-01〜D-08 は提案既定値で決定（2026-12-18）。Phase 0 プローブ v0.0.1 を実機実行し結果を回収済み（2026-12-18、V-01 は第8節）。v0.1.0 で概要・ARP機器一覧・エクスポートを実装した。リポジトリは public の `ehjivh/Kindle-NetProbe` を使う（2026-12-18決定）。プローブ結果やエクスポートなど実ネットワークのデータはリポジトリへ入れない
 - 作成日: 2026-12-18
 
 ## 1. 目的
@@ -121,13 +121,29 @@ ICMP ping は LuaSocket から直接送れず、busybox `ping` の逐次実行�
 - D-07 公開: public リポジトリ `ehjivh/Kindle-NetProbe` を使う（2026-12-18に既定値から変更）。実ネットワークのデータ（プローブ結果、エクスポート、SSID・MAC・IPの実測値）はコミットしない。ライセンスは MIT（Copyright (c) 2026 Tatsuki Yonezawa、2026-12-18決定）である。
 - D-08 対象機: PW3 で実証し、追加購入予定の第7世代でも同じものを使う。新しめの Signature Edition での動作は未検証として扱う。
 
-## 8. 未確定・要実機確認
+## 8. Phase 0 実機結果（V-01、2026-12-18、PW3 / FW 5.16.2.1.1 / KOReader 2026.07.1）
 
-- SSID / BSSID / RSSI の取得経路（astroframe では SSID 不可だった）。
-- DHCP サーバー IP とリース期限がどこかに残っているか。
-- `ping`、`iw`、`wpa_cli`、lipc 各プロパティの有無と出力形式。
-- 標準走査の所要時間と電池消費、Wi-Fi スリープとの干渉。
-- クライアント分離や VLAN のある職場ネットワークでどこまで見えるか。
+実測値（SSID・IP・MAC）は public リポジトリへ入れない。以下は取得可否と経路のみである。
+
+| 項目 | 結果 | 経路・備考 |
+|---|---|---|
+| 自IP・マスク・ブロードキャスト・MAC | 可 | `ip addr`、`ifconfig`、`/sys/class/net/wlan0/` |
+| ゲートウェイ・サブネット | 可 | `/proc/net/route`、`ip route`、`route -n` |
+| DNSサーバー | 可 | `/tmp/resolv.conf`、`/etc/resolv.conf`（`/var/run/resolv.conf` へのシンボリックリンク）、`/var/run/resolv.conf` の3か所が同一内容だった |
+| SSID・BSSID・周波数・信号強度(dBm)・TXビットレート | 可 | `iw wlan0 link` と `wpa_cli status`。astroframe で不可だったのは `iwgetid` と lipc `ssid` を使っていたためである |
+| 暗号方式・WPA状態 | 可 | `wpa_cli status`（key_mgmt、pairwise/group cipher、wpa_state） |
+| lipc wifid | 一部可 | `cmState`、`macAddress`、`signalStrength`（n/5）のみ。`ssid`、`bssid`、`ipAddress`、`rssi`、`channel`、`frequency`、`dhcpServer`、`leaseTime`、`gateway`、`dnsServer`、`connected`、`interface` は存在しない。失敗時も終了コードは0で、本文に `lipcErrNoSuchProperty` が出る |
+| DHCPサーバー・リース期限 | 不可 | リースファイルは無く、`udhcpc` は pid ファイルのみ残す。推測で埋めず「不明」とする |
+| ARPテーブル | 可 | `/proc/net/arp`、`ip neigh`、`arp -an`。プローブ時点ではゲートウェイのみが載っていた |
+| ping・nslookup | 可 | ゲートウェイ／DNSへの ping は成功（応答時間は数ms〜数百msとばらつく）。`nslookup` は DNS サーバー名も返す |
+| IPv6 | 不可 | `/proc/net/if_inet6` と `/proc/net/ipv6_route` が無く、`ip -6 route` は IPv4 のルートを返す |
+| LuaSocket | 可 | 3.1.0。tcp/udp/select、dns.gethostname/toip/tohostname/getaddrinfo/getnameinfo あり。UDP の broadcast オプションは未bind状態では nil が返ったため、bind 後の再確認を v0.1.0 のプローブに入れた |
+| 実行権限 | root | `id` は uid=0。ただし設計上、権限を前提にした取得はしない |
+| その他 | — | `iwconfig` は wireless extensions 無し、`iwgetid` は失敗、`/proc/net/wireless` は見出しのみ、`Device.firmware_rev` は空（`/etc/prettyversion.txt` で代替可） |
+
+プローブ自体の不具合も2件見つかり、v0.1.0 で修正した。`timeout` 経由ではシェル組み込みの `command -v` が実行できずコマンド有無の判定が無効だったこと（`sh -c` 経由へ変更）と、lipc の失敗が終了コード0のため OK と数えられていたこと（本文のエラー文字列で判定）である。
+
+残る未確定は、標準走査（TCP接続誘発＋ARP再読）の所要時間と取りこぼし、UDP broadcast／マルチキャストの bind 後挙動、クライアント分離や VLAN のあるネットワークでの見え方である。
 
 ## 参考
 

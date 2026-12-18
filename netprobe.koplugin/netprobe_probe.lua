@@ -15,7 +15,7 @@ can be unit-tested on a host without KOReader.
 
 local Probe = {}
 
-Probe.VERSION = "0.0.1"
+Probe.VERSION = "0.1.0"
 
 -- Commands whose mere existence decides later design choices.
 Probe.COMMANDS = {
@@ -108,6 +108,16 @@ function Probe.cap(s, limit)
     if #s <= limit then return s end
     return s:sub(1, limit)
         .. string.format("\n... [truncated: %d bytes total]", #s)
+end
+
+-- Some Kindle tools report failure in the body while exiting 0
+-- (lipc-get-prop for a nonexistent property, seen on device
+-- 2026-12-18). Such items count as not obtainable.
+function Probe.is_error_body(body)
+    if type(body) ~= "string" then return false end
+    return body:find("failed to access property", 1, true) ~= nil
+        or body:find("lipcErr", 1, true) ~= nil
+        or body:find("can't execute", 1, true) ~= nil
 end
 
 function Probe.valid_ipv4(s)
@@ -262,7 +272,8 @@ function Probe.collect(opts)
     for _, prop in ipairs(Probe.LIPC_PROPS) do
         local cmd = "lipc-get-prop -s com.lab126.wifid " .. prop
         local out, ok_run = run(cmd)
-        add("lipc wifid", prop, cmd, out, ok_run == false)
+        add("lipc wifid", prop, cmd, out,
+            ok_run == false or Probe.is_error_body(out))
     end
 
     -- Derived values, with their sources kept visible.

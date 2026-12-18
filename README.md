@@ -8,21 +8,25 @@ CSV / JSON / Markdown export.
 
 ## Status
 
-Phase 0 (capability probe) — v0.0.1. The probe inventories, read-only,
-which network commands, files and properties this device actually
-provides, and writes a text report to `documents/netprobe/` on the
-device. The full application (overview, device list, history, diff,
-export) is specified in [SPEC.md](SPEC.md) and not yet implemented.
-On-device verification of the probe is pending.
+v0.1.0: overview of the current network (SSID, BSSID, IP, gateway,
+DNS, signal), devices observed in the ARP cache, and
+CSV / JSON / Markdown export (with a masked variant) to
+`documents/netprobe/` on the device. The Phase 0 capability probe
+remains in the menu; its on-device findings are recorded in
+[SPEC.md](SPEC.md) section 8. History, diff, labels and active
+discovery are specified but not yet implemented. DHCP server and
+lease time are not obtainable on this device and are reported as
+unknown.
 
 ## Install the probe
 
 1. Copy the `netprobe.koplugin` folder into `koreader/plugins/` on
    the Kindle.
 2. Restart KOReader.
-3. With Wi-Fi connected, open the menu **NetProbe プローブ** and run
-   the passive probe, then the variant including ping / nslookup.
-   See [README-PROBE.md](README-PROBE.md) for details (Japanese).
+3. With Wi-Fi connected, open the menu **NetProbe** for the
+   overview, export, probe and update items. See
+   [README-PROBE.md](README-PROBE.md) for the probe procedure
+   (Japanese).
 
 Self-update is built in: the menu item **アップデート確認** checks
 GitHub Releases of this repository, downloads the

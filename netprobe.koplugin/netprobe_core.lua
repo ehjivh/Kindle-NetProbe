@@ -1,0 +1,424 @@
+--[[--
+Kindle NetProbe core logic (pure, host-testable).
+
+Parsers for the device outputs confirmed in Phase 0 on a PW3
+(FW 5.16.2.1.1, KOReader 2026.07.1): `ip addr`, `iw wlan0 link`,
+`wpa_cli status`, /proc/net/arp, /proc/net/route and resolv.conf.
+SSID/BSSID/signal come from iw/wpa_cli: lipc wifid has no ssid
+property and iwgetid fails on this device. DHCP server and lease
+time are not obtainable (no lease file; udhcpc keeps only a pid
+file), so snapshots record them as unknown rather than guessing.
+--]]--
+
+local Probe = require("netprobe_probe")
+
+local Core = {}
+
+--------------------------------------------------------------------------
+-- Parsers
+--------------------------------------------------------------------------
+
+function Core.parse_ip_addr(text)
+    local ifaces, current = {}, nil
+    if type(text) ~= "string" then return ifaces end
+    for line in text:gmatch("[^\n]+") do
+        local name = line:match("^%d+:%s+([%w_%-%.]+)[:@]")
+        if name then
+            current = { name = name }
+            ifaces[#ifaces + 1] = current
+        elseif current then
+            local mac = line:match("link/ether%s+([%x:]+)")
+            if mac then current.mac = mac:lower() end
+            local ip, prefix, brd = line:match(
+                "inet%s+(%d+%.%d+%.%d+%.%d+)/(%d+)%s+brd%s+(%S+)")
+            if not ip then
+                ip, prefix = line:match(
+                    "inet%s+(%d+%.%d+%.%d+%.%d+)/(%d+)")
+            end
+            if ip and not current.ipv4 then
+                current.ipv4 = ip
+                current.prefix = tonumber(prefix)
+                current.broadcast = brd
+            end
+        end
+    end
+    return ifaces
+end
+
+function Core.parse_arp(text)
+    local devices = {}
+    if type(text) ~= "string" then return devices end
+    for line in text:gmatch("[^\n]+") do
+        local ip, flags, mac, dev = line:match(
+            "^(%d+%.%d+%.%d+%.%d+)%s+0x%x+%s+(0x%x+)%s+([%x:]+)%s+%S+%s+(%S+)")
+        if ip and mac then
+            mac = mac:lower()
+            local complete = flags == "0x2"
+                and mac ~= "00:00:00:00:00:00"
+            devices[#devices + 1] = {
+                ip = ip, mac = mac, interface = dev,
+                arp_flags = flags, complete = complete,
+                methods = { "arp" },
+            }
+        end
+    end
+    return devices
+end
+
+function Core.parse_iw_link(text)
+    local out = {}
+    if type(text) ~= "string" then return out end
+    out.bssid = text:match("Connected to%s+([%x:]+)")
+    if out.bssid then out.bssid = out.bssid:lower() end
+    out.ssid = Probe.trim(text:match("\n%s*SSID:%s*([^\n]+)"))
+    out.freq_mhz = tonumber(text:match("freq:%s*(%d+)"))
+    out.signal_dbm = tonumber(text:match("signal:%s*(-?%d+)%s*dBm"))
+    out.tx_bitrate = Probe.trim(
+        text:match("tx bitrate:%s*([^\n]+)"))
+    return out
+end
+
+function Core.parse_wpa_status(text)
+    local out = {}
+    if type(text) ~= "string" then return out end
+    for line in text:gmatch("[^\n]+") do
+        local k, v = line:match("^([%w_]+)=(.*)$")
+        if k then out[k] = Probe.trim(v) end
+    end
+    return out
+end
+
+--------------------------------------------------------------------------
+-- Subnet arithmetic
+--------------------------------------------------------------------------
+
+local function ip_to_num(ip)
+    local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then return nil end
+    return ((tonumber(a) * 256 + tonumber(b)) * 256
+        + tonumber(c)) * 256 + tonumber(d)
+end
+
+local function num_to_ip(n)
+    local parts = {}
+    for i = 3, 0, -1 do
+        local p = math.floor(n / 256 ^ i) % 256
+        parts[#parts + 1] = tostring(p)
+    end
+    return table.concat(parts, ".")
+end
+
+function Core.subnet(ip, prefix)
+    if not Probe.valid_ipv4(ip) or not prefix
+        or prefix < 0 or prefix > 32 then
+        return nil
+    end
+    local size = 2 ^ (32 - prefix)
+    local base = math.floor(ip_to_num(ip) / size) * size
+    return {
+        network = num_to_ip(base),
+        broadcast = num_to_ip(base + size - 1),
+        prefix = prefix,
+        addresses = size,
+    }
+end
+
+function Core.is_private_ipv4(ip)
+    if not Probe.valid_ipv4(ip) then return false end
+    local a, b = ip:match("^(%d+)%.(%d+)%.")
+    a, b = tonumber(a), tonumber(b)
+    if a == 10 or a == 127 then return true end
+    if a == 172 and b >= 16 and b <= 31 then return true end
+    if a == 192 and b == 168 then return true end
+    if a == 169 and b == 254 then return true end
+    if a == 100 and b >= 64 and b <= 127 then return true end
+    return false
+end
+
+--------------------------------------------------------------------------
+-- Snapshot
+--------------------------------------------------------------------------
+
+-- inputs: raw texts {ip_addr, iw_link, wpa_status, arp, route,
+-- resolv = {path -> text}, lipc_state, lipc_signal}, now_str.
+function Core.build_snapshot(inputs)
+    inputs = inputs or {}
+    local ifaces = Core.parse_ip_addr(inputs.ip_addr)
+    local wlan = nil
+    for _, iface in ipairs(ifaces) do
+        if iface.name == "wlan0" then wlan = iface end
+    end
+    if not wlan then
+        for _, iface in ipairs(ifaces) do
+            if iface.ipv4 and iface.ipv4 ~= "127.0.0.1" then
+                wlan = iface
+                break
+            end
+        end
+    end
+    wlan = wlan or {}
+    local iw = Core.parse_iw_link(inputs.iw_link)
+    local wpa = Core.parse_wpa_status(inputs.wpa_status)
+    local gateway = Probe.parse_gateway_from_proc_route(inputs.route)
+    local dns, dns_sources = {}, {}
+    for _, path in ipairs({ "/tmp/resolv.conf",
+        "/etc/resolv.conf", "/var/run/resolv.conf" }) do
+        local servers = Probe.parse_dns_servers(
+            inputs.resolv and inputs.resolv[path])
+        if #servers > 0 then
+            dns_sources[path] = servers
+            for _, ip in ipairs(servers) do
+                local seen = false
+                for _, have in ipairs(dns) do
+                    if have == ip then seen = true end
+                end
+                if not seen then dns[#dns + 1] = ip end
+            end
+        end
+    end
+    local subnet = wlan.ipv4
+        and Core.subnet(wlan.ipv4, wlan.prefix) or nil
+
+    local devices = Core.parse_arp(inputs.arp)
+    local by_ip = {}
+    for _, d in ipairs(devices) do by_ip[d.ip] = d end
+    local function mark(ip, role, mac)
+        if not ip then return end
+        local d = by_ip[ip]
+        if not d then
+            d = { ip = ip, mac = mac, methods = {} }
+            devices[#devices + 1] = d
+            by_ip[ip] = d
+        end
+        d.role = role
+        if mac and not d.mac then d.mac = mac end
+    end
+    mark(gateway, "gateway")
+    mark(wlan.ipv4, "self", wlan.mac)
+    table.sort(devices, function(x, y)
+        return (ip_to_num(x.ip) or 0) < (ip_to_num(y.ip) or 0)
+    end)
+
+    return {
+        schema_version = 1,
+        generated_at = inputs.now_str,
+        overview = {
+            interface = wlan.name,
+            ipv4 = wlan.ipv4,
+            prefix = wlan.prefix,
+            mac = wlan.mac,
+            subnet = subnet and (subnet.network .. "/"
+                .. subnet.prefix) or nil,
+            broadcast = wlan.broadcast
+                or (subnet and subnet.broadcast),
+            gateway = gateway,
+            dns = dns,
+            dns_sources = dns_sources,
+            ssid = iw.ssid or wpa.ssid,
+            bssid = iw.bssid or wpa.bssid,
+            freq_mhz = iw.freq_mhz
+                or tonumber(wpa.freq or ""),
+            signal_dbm = iw.signal_dbm,
+            signal_lipc = Probe.trim(inputs.lipc_signal),
+            tx_bitrate = iw.tx_bitrate,
+            wpa_state = wpa.wpa_state,
+            key_mgmt = wpa.key_mgmt,
+            lipc_state = Probe.trim(inputs.lipc_state),
+            dhcp_server = nil, -- not obtainable on this device
+            dhcp_lease = nil,  -- not obtainable on this device
+        },
+        devices = devices,
+        unknown = {
+            "dhcp_server", "dhcp_lease",
+            "other devices' DHCP leases (client cannot read them)",
+        },
+        note = "Devices are those observed (ARP cache), "
+            .. "not a guaranteed complete list. Sleeping devices "
+            .. "and client-isolated or other-VLAN devices may "
+            .. "not appear.",
+    }
+end
+
+--------------------------------------------------------------------------
+-- Export
+--------------------------------------------------------------------------
+
+function Core.mask_mac(mac)
+    if type(mac) ~= "string" then return mac end
+    return (mac:gsub("^(%x%x:%x%x:%x%x):%x%x:%x%x:%x%x$",
+        "%1:xx:xx:xx"))
+end
+
+local function shown(value, mask, kind)
+    if value == nil then return nil end
+    if mask and kind == "mac" then return Core.mask_mac(value) end
+    if mask and (kind == "ssid" or kind == "bssid") then
+        return kind == "bssid" and Core.mask_mac(value) or "(masked)"
+    end
+    return value
+end
+
+local function csv_escape(v)
+    v = tostring(v == nil and "" or v)
+    if v:find('[",\n]') then
+        v = '"' .. v:gsub('"', '""') .. '"'
+    end
+    return v
+end
+
+function Core.export_csv(snapshot, mask)
+    local lines = {
+        "ip,mac,role,interface,arp_flags,complete,methods",
+    }
+    for _, d in ipairs(snapshot.devices) do
+        lines[#lines + 1] = table.concat({
+            csv_escape(d.ip),
+            csv_escape(shown(d.mac, mask, "mac")),
+            csv_escape(d.role),
+            csv_escape(d.interface),
+            csv_escape(d.arp_flags),
+            csv_escape(d.complete == nil and ""
+                or tostring(d.complete)),
+            csv_escape(table.concat(d.methods or {}, "+")),
+        }, ",")
+    end
+    -- UTF-8 BOM for spreadsheet tools.
+    return "\239\187\191" .. table.concat(lines, "\n") .. "\n"
+end
+
+local function json_escape(s)
+    return '"' .. tostring(s):gsub('[%z\1-\31\\"]', function(c)
+        if c == '"' then return '\\"' end
+        if c == "\\" then return "\\\\" end
+        if c == "\n" then return "\\n" end
+        if c == "\r" then return "\\r" end
+        if c == "\t" then return "\\t" end
+        return string.format("\\u%04x", c:byte())
+    end) .. '"'
+end
+
+local function json_encode(v, indent)
+    indent = indent or ""
+    local inner = indent .. "  "
+    if v == nil then return "null" end
+    if type(v) == "boolean" or type(v) == "number" then
+        return tostring(v)
+    end
+    if type(v) == "string" then return json_escape(v) end
+    if type(v) == "table" then
+        local is_array = #v > 0
+        if not is_array then
+            for _ in pairs(v) do is_array = false break end
+        end
+        local parts = {}
+        if is_array then
+            for _, item in ipairs(v) do
+                parts[#parts + 1] = inner
+                    .. json_encode(item, inner)
+            end
+            if #parts == 0 then return "[]" end
+            return "[\n" .. table.concat(parts, ",\n")
+                .. "\n" .. indent .. "]"
+        end
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+            parts[#parts + 1] = inner .. json_escape(k) .. ": "
+                .. json_encode(v[k], inner)
+        end
+        if #parts == 0 then return "{}" end
+        return "{\n" .. table.concat(parts, ",\n")
+            .. "\n" .. indent .. "}"
+    end
+    return json_escape(tostring(v))
+end
+
+-- Deep copy with masking applied, so exports never mutate the
+-- snapshot the UI is showing.
+local function masked_copy(snapshot)
+    local copy = {
+        schema_version = snapshot.schema_version,
+        generated_at = snapshot.generated_at,
+        overview = {},
+        devices = {},
+        unknown = snapshot.unknown,
+        note = snapshot.note,
+        masked = true,
+    }
+    for k, v in pairs(snapshot.overview) do
+        copy.overview[k] = v
+    end
+    copy.overview.mac = Core.mask_mac(snapshot.overview.mac)
+    copy.overview.bssid = Core.mask_mac(snapshot.overview.bssid)
+    if snapshot.overview.ssid then
+        copy.overview.ssid = "(masked)"
+    end
+    for _, d in ipairs(snapshot.devices) do
+        local nd = {}
+        for k, v in pairs(d) do nd[k] = v end
+        nd.mac = Core.mask_mac(d.mac)
+        copy.devices[#copy.devices + 1] = nd
+    end
+    return copy
+end
+
+function Core.export_json(snapshot, mask)
+    local data = mask and masked_copy(snapshot) or snapshot
+    return json_encode(data) .. "\n"
+end
+
+function Core.export_markdown(snapshot, mask)
+    local o = snapshot.overview
+    local function row(label, value)
+        return "| " .. label .. " | "
+            .. tostring(value == nil and "不明" or value) .. " |"
+    end
+    local lines = {
+        "# Kindle NetProbe snapshot",
+        "",
+        "Generated: " .. tostring(snapshot.generated_at),
+        "",
+        "## Overview",
+        "",
+        "| Item | Value |",
+        "|---|---|",
+        row("SSID", shown(o.ssid, mask, "ssid")),
+        row("BSSID", shown(o.bssid, mask, "bssid")),
+        row("Interface", o.interface),
+        row("IPv4", o.ipv4 and (o.ipv4 .. "/"
+            .. tostring(o.prefix)) or nil),
+        row("MAC", shown(o.mac, mask, "mac")),
+        row("Subnet", o.subnet),
+        row("Gateway", o.gateway),
+        row("DNS", #o.dns > 0
+            and table.concat(o.dns, ", ") or nil),
+        row("DHCP server", o.dhcp_server),
+        row("DHCP lease", o.dhcp_lease),
+        row("Frequency (MHz)", o.freq_mhz),
+        row("Signal (dBm)", o.signal_dbm),
+        row("TX bitrate", o.tx_bitrate),
+        row("WPA state", o.wpa_state),
+        "",
+        "## Devices (observed)",
+        "",
+        "| IP | MAC | Role | Methods |",
+        "|---|---|---|---|",
+    }
+    for _, d in ipairs(snapshot.devices) do
+        lines[#lines + 1] = "| " .. d.ip .. " | "
+            .. tostring(shown(d.mac, mask, "mac") or "不明")
+            .. " | " .. tostring(d.role or "")
+            .. " | " .. table.concat(d.methods or {}, "+")
+            .. " |"
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = snapshot.note
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Unknown on this device: "
+        .. table.concat(snapshot.unknown, "; ") .. "."
+    lines[#lines + 1] = ""
+    return table.concat(lines, "\n")
+end
+
+return Core
