@@ -187,7 +187,7 @@ local function draw_fit(bb, text, x, y, max_w, size, bold, color,
     return draw_text(bb, text, x, y, size, bold, color)
 end
 
-local function draw_button(bb, rect, label, scale, filled)
+local function draw_button(bb, rect, label, scale, filled, font_size)
     if filled then
         bb:paintRect(rect.x, rect.y, rect.w, rect.h, BLACK)
     else
@@ -196,7 +196,7 @@ local function draw_button(bb, rect, label, scale, filled)
         bb:paintRect(rect.x, rect.y, 3, rect.h, BLACK)
         bb:paintRect(rect.x + rect.w - 3, rect.y, 3, rect.h, BLACK)
     end
-    local size = math.floor(30 * scale)
+    local size = math.floor((font_size or 30) * scale)
     local dimen = text_dimen(label, size, true)
     draw_fit(bb, label, rect.x, rect.y
         + math.floor((rect.h - dimen.h) / 2),
@@ -315,13 +315,15 @@ function Frame:_row(bb, L, y, label, value)
     return y + math.floor(60 * L.scale)
 end
 
-function Frame:_action_button(bb, L, y, label, action, filled)
+function Frame:_action_button(bb, L, y, label, action, filled, small)
     local rect = {
         x = L.margin, y = y,
-        w = L.w - 2 * L.margin,
-        h = math.floor(104 * L.scale),
+        w = small and math.floor((L.w - 2 * L.margin) * 0.42)
+            or (L.w - 2 * L.margin),
+        h = math.floor((small and 64 or 104) * L.scale),
     }
-    draw_button(bb, rect, label, L.scale, filled)
+    draw_button(bb, rect, label, L.scale, filled,
+        small and 25 or nil)
     self.buttons[#self.buttons + 1] = { rect = rect, action = action }
     return y + rect.h + math.floor(28 * L.scale)
 end
@@ -585,7 +587,7 @@ function Frame:_paint_overview(bb, L)
         UIManager:setDirty(self, "full")
         UIManager:scheduleIn(0.3,
             function() self:refresh_data() end)
-    end, false)
+    end, false, true)
 end
 
 function Frame:_paint_devices(bb, L)
@@ -613,7 +615,7 @@ function Frame:_paint_devices(bb, L)
     draw_text(bb, title, L.margin, y,
         math.floor(27 * L.scale), true, BLACK)
     y = y + math.floor(64 * L.scale)
-    local row_h = math.floor(88 * L.scale)
+    local row_h = math.floor(94 * L.scale)
     local first = (self.device_page - 1) * per_page + 1
     local last = math.min(#snap.devices, first + per_page - 1)
     for i = first, last do
@@ -624,7 +626,7 @@ function Frame:_paint_devices(bb, L)
             L.w - 2 * L.margin, math.floor(30 * L.scale),
             true, BLACK)
         draw_fit(bb, d.mac or "MAC不明",
-            L.margin, y + math.floor(44 * L.scale),
+            L.margin, y + math.floor(52 * L.scale),
             L.w - 2 * L.margin, math.floor(24 * L.scale),
             false, DARK_GRAY)
         y = y + row_h
@@ -668,7 +670,7 @@ function Frame:_paint_devices(bb, L)
         UIManager:setDirty(self, "full")
         UIManager:scheduleIn(0.3,
             function() self:refresh_data() end)
-    end, false)
+    end, false, true)
 end
 
 function Frame:_paint_export(bb, L)
