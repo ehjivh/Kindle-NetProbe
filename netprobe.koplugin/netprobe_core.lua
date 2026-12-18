@@ -12,7 +12,7 @@ file), so snapshots record them as unknown rather than guessing.
 
 local Core = {}
 
-Core.VERSION = "0.2.1"
+Core.VERSION = "0.3.0"
 
 --------------------------------------------------------------------------
 -- Small helpers (formerly in the Phase 0 probe module, removed in
@@ -201,6 +201,95 @@ function Core.is_private_ipv4(ip)
     return false
 end
 
+-- Scan targets for the standard profile. Only RFC1918 and
+-- link-local ranges are scannable; loopback and the CGNAT range
+-- (100.64.0.0/10, e.g. Tailscale) are excluded even though
+-- is_private_ipv4 counts them as non-public. A subnet wider than
+-- /22 is narrowed to the /24 containing this device, and the
+-- caller must say so. Returns targets, info or nil, reason.
+function Core.scan_targets(ip, prefix)
+    if not Core.valid_ipv4(ip) or not prefix then
+        return nil, "自IPが取得できていない"
+    end
+    local a, b = ip:match("^(%d+)%.(%d+)%.")
+    a, b = tonumber(a), tonumber(b)
+    local scannable = a == 10
+        or (a == 172 and b >= 16 and b <= 31)
+        or (a == 192 and b == 168)
+        or (a == 169 and b == 254)
+    if not scannable then
+        return nil, "プライベート／リンクローカル以外は走査しない"
+    end
+    local effective = prefix
+    local limited = false
+    if prefix < 22 then
+        effective = 24
+        limited = true
+    end
+    if effective >= 31 then
+        return nil, "サブネットが小さすぎる"
+    end
+    local sub = Core.subnet(ip, effective)
+    local base = ip_to_num(sub.network)
+    local targets = {}
+    for n = base + 1, base + sub.addresses - 2 do
+        local target = num_to_ip(n)
+        if target ~= ip then
+            targets[#targets + 1] = target
+        end
+    end
+    return targets, {
+        network = sub.network, prefix = effective,
+        limited = limited,
+    }
+end
+
+-- Merge a re-read ARP table into a snapshot after a standard
+-- scan. Only complete entries count as observed; incomplete
+-- entries (no ARP reply) are dropped, including ones that were
+-- already in the snapshot. Roles already assigned are kept.
+-- Returns the number of newly observed devices.
+function Core.merge_arp(snapshot, arp_text, method)
+    local by_ip = {}
+    local kept = {}
+    for _, d in ipairs(snapshot.devices) do
+        if d.complete ~= false or d.role then
+            by_ip[d.ip] = d
+            kept[#kept + 1] = d
+        end
+    end
+    local added = 0
+    for _, entry in ipairs(Core.parse_arp(arp_text)) do
+        if entry.complete then
+            local d = by_ip[entry.ip]
+            if not d then
+                d = entry
+                kept[#kept + 1] = d
+                by_ip[entry.ip] = d
+                added = added + 1
+            else
+                d.mac = entry.mac
+                d.interface = entry.interface
+                d.arp_flags = entry.arp_flags
+                d.complete = true
+            end
+            d.methods = d.methods or {}
+            local seen = false
+            for _, m in ipairs(d.methods) do
+                if m == method then seen = true end
+            end
+            if method and not seen then
+                d.methods[#d.methods + 1] = method
+            end
+        end
+    end
+    table.sort(kept, function(x, y)
+        return (ip_to_num(x.ip) or 0) < (ip_to_num(y.ip) or 0)
+    end)
+    snapshot.devices = kept
+    return added
+end
+
 --------------------------------------------------------------------------
 -- Snapshot
 --------------------------------------------------------------------------
@@ -308,21 +397,6 @@ end
 -- Export
 --------------------------------------------------------------------------
 
-function Core.mask_mac(mac)
-    if type(mac) ~= "string" then return mac end
-    return (mac:gsub("^(%x%x:%x%x:%x%x):%x%x:%x%x:%x%x$",
-        "%1:xx:xx:xx"))
-end
-
-local function shown(value, mask, kind)
-    if value == nil then return nil end
-    if mask and kind == "mac" then return Core.mask_mac(value) end
-    if mask and (kind == "ssid" or kind == "bssid") then
-        return kind == "bssid" and Core.mask_mac(value) or "(masked)"
-    end
-    return value
-end
-
 local function csv_escape(v)
     v = tostring(v == nil and "" or v)
     if v:find('[",\n]') then
@@ -331,14 +405,14 @@ local function csv_escape(v)
     return v
 end
 
-function Core.export_csv(snapshot, mask)
+function Core.export_csv(snapshot)
     local lines = {
         "ip,mac,role,interface,arp_flags,complete,methods",
     }
     for _, d in ipairs(snapshot.devices) do
         lines[#lines + 1] = table.concat({
             csv_escape(d.ip),
-            csv_escape(shown(d.mac, mask, "mac")),
+            csv_escape(d.mac),
             csv_escape(d.role),
             csv_escape(d.interface),
             csv_escape(d.arp_flags),
@@ -399,41 +473,11 @@ local function json_encode(v, indent)
     return json_escape(tostring(v))
 end
 
--- Deep copy with masking applied, so exports never mutate the
--- snapshot the UI is showing.
-local function masked_copy(snapshot)
-    local copy = {
-        schema_version = snapshot.schema_version,
-        generated_at = snapshot.generated_at,
-        overview = {},
-        devices = {},
-        unknown = snapshot.unknown,
-        note = snapshot.note,
-        masked = true,
-    }
-    for k, v in pairs(snapshot.overview) do
-        copy.overview[k] = v
-    end
-    copy.overview.mac = Core.mask_mac(snapshot.overview.mac)
-    copy.overview.bssid = Core.mask_mac(snapshot.overview.bssid)
-    if snapshot.overview.ssid then
-        copy.overview.ssid = "(masked)"
-    end
-    for _, d in ipairs(snapshot.devices) do
-        local nd = {}
-        for k, v in pairs(d) do nd[k] = v end
-        nd.mac = Core.mask_mac(d.mac)
-        copy.devices[#copy.devices + 1] = nd
-    end
-    return copy
+function Core.export_json(snapshot)
+    return json_encode(snapshot) .. "\n"
 end
 
-function Core.export_json(snapshot, mask)
-    local data = mask and masked_copy(snapshot) or snapshot
-    return json_encode(data) .. "\n"
-end
-
-function Core.export_markdown(snapshot, mask)
+function Core.export_markdown(snapshot)
     local o = snapshot.overview
     local function row(label, value)
         return "| " .. label .. " | "
@@ -448,12 +492,12 @@ function Core.export_markdown(snapshot, mask)
         "",
         "| 項目 | 値 |",
         "|---|---|",
-        row("SSID", shown(o.ssid, mask, "ssid")),
-        row("BSSID", shown(o.bssid, mask, "bssid")),
+        row("SSID", o.ssid),
+        row("BSSID", o.bssid),
         row("インターフェース", o.interface),
         row("IPv4", o.ipv4 and (o.ipv4 .. "/"
             .. tostring(o.prefix)) or nil),
-        row("MAC", shown(o.mac, mask, "mac")),
+        row("MAC", o.mac),
         row("サブネット", o.subnet),
         row("ゲートウェイ", o.gateway),
         row("DNS", #o.dns > 0
@@ -472,7 +516,7 @@ function Core.export_markdown(snapshot, mask)
     }
     for _, d in ipairs(snapshot.devices) do
         lines[#lines + 1] = "| " .. d.ip .. " | "
-            .. tostring(shown(d.mac, mask, "mac") or "不明")
+            .. tostring(d.mac or "不明")
             .. " | " .. tostring(d.role or "")
             .. " | " .. table.concat(d.methods or {}, "+")
             .. " |"

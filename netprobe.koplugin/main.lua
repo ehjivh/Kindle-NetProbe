@@ -3,7 +3,9 @@ Kindle NetProbe.
 
 Full-screen Japanese UI for LAN inventory from the Kindle itself:
 overview of the current network, devices observed in the ARP
-cache, and CSV / JSON / Markdown export to documents/netprobe/.
+cache (plus an explicit standard scan that induces ARP replies
+with short TCP connect attempts), and CSV / JSON / Markdown
+export to documents/netprobe/.
 No settings are changed and no Wi-Fi credentials are read. The
 Phase 0 capability probe was removed in v0.2.0 after its findings
 were recorded in SPEC.md section 8.
@@ -114,18 +116,17 @@ local function collect_snapshot()
     }
 end
 
-local function export_snapshot(snapshot, mask)
+local function export_snapshot(snapshot)
     local dir = output_dir()
     ensure_dir(dir)
     local stamp = os.date("%Y%m%d-%H%M%S")
-        .. (mask and "_masked" or "")
     local files = {
         { name = "netprobe_" .. stamp .. ".csv",
-          body = Core.export_csv(snapshot, mask) },
+          body = Core.export_csv(snapshot) },
         { name = "netprobe_" .. stamp .. ".json",
-          body = Core.export_json(snapshot, mask) },
+          body = Core.export_json(snapshot) },
         { name = "netprobe_" .. stamp .. ".md",
-          body = Core.export_markdown(snapshot, mask) },
+          body = Core.export_markdown(snapshot) },
     }
     local written = {}
     for _, file in ipairs(files) do
@@ -225,6 +226,9 @@ function Frame:init()
     }
     self.tab = "overview"
     self.snapshot = nil
+    self.scan = nil
+    self.scan_status = nil
+    self.device_page = 1
     self.status = "取得しています…"
     self.buttons = {}
     self:registerTouchZones({
@@ -252,6 +256,9 @@ function Frame:_layout()
 end
 
 function Frame:refresh_data()
+    self:_cancel_scan(true)
+    self.scan_status = nil
+    self.device_page = 1
     local ok, snapshot = pcall(collect_snapshot)
     if ok and snapshot then
         self.snapshot = snapshot
@@ -271,6 +278,7 @@ function Frame:onTap(ges)
         local tab = TABS[idx]
         if not tab then return true end
         if tab.id == "close" then
+            self:_cancel_scan(true)
             if self.on_close then self.on_close() end
         else
             self.tab = tab.id
@@ -316,6 +324,219 @@ function Frame:_action_button(bb, L, y, label, action, filled)
     draw_button(bb, rect, label, L.scale, filled)
     self.buttons[#self.buttons + 1] = { rect = rect, action = action }
     return y + rect.h + math.floor(28 * L.scale)
+end
+
+function Frame:_half_buttons(bb, L, y, left_label, left_action,
+        right_label, right_action)
+    local gap = math.floor(16 * L.scale)
+    local w = math.floor((L.w - 2 * L.margin - gap) / 2)
+    local h = math.floor(76 * L.scale)
+    local left = { x = L.margin, y = y, w = w, h = h }
+    local right = { x = L.margin + w + gap, y = y, w = w, h = h }
+    draw_button(bb, left, left_label, L.scale, false)
+    draw_button(bb, right, right_label, L.scale, false)
+    self.buttons[#self.buttons + 1] =
+        { rect = left, action = left_action }
+    self.buttons[#self.buttons + 1] =
+        { rect = right, action = right_action }
+    return y + h + math.floor(20 * L.scale)
+end
+
+--------------------------------------------------------------------------
+-- Standard scan: short TCP connect attempts across the subnet to
+-- induce ARP replies, then re-read the ARP table. Explicit action
+-- only; private / link-local ranges only (Core.scan_targets).
+-- Non-blocking sockets, at most 32 in flight, 0.8 s per attempt,
+-- chunked through UIManager:scheduleIn so taps (cancel, tabs,
+-- close) keep working between chunks.
+--------------------------------------------------------------------------
+
+local SCAN_PORT = 80
+local SCAN_IN_FLIGHT = 32
+local SCAN_TIMEOUT = 0.8
+
+function Frame:_scan_flag_path()
+    return DataStorage:getFullDataDir()
+        .. "/settings/netprobe_scan_confirmed"
+end
+
+function Frame:request_scan()
+    if self.scan then
+        self:_cancel_scan(false)
+        return
+    end
+    local snap = self.snapshot
+    if not snap then return end
+    local targets, info = Core.scan_targets(
+        snap.overview.ipv4, snap.overview.prefix)
+    if not targets then
+        self.scan_status = "標準走査できない: " .. tostring(info)
+        UIManager:setDirty(self, "full")
+        return
+    end
+    local flag = io.open(self:_scan_flag_path(), "rb")
+    if flag then
+        flag:close()
+        self:_start_scan(targets, info)
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = "標準走査は、サブネット内の各アドレスへ"
+            .. "短いTCP接続を試みてARP応答を集める。\n"
+            .. "自分が管理する、または許可を得た"
+            .. "ネットワークでのみ実行してほしい。\n"
+            .. "対象: " .. info.network .. "/"
+            .. tostring(info.prefix) .. "（"
+            .. tostring(#targets) .. "件）",
+        ok_text = "走査する",
+        cancel_text = "やめる",
+        ok_callback = function()
+            local f = io.open(self:_scan_flag_path(), "wb")
+            if f then f:write("confirmed\n") f:close() end
+            self:_start_scan(targets, info)
+        end,
+    })
+end
+
+function Frame:_start_scan(targets, info)
+    local ok, socket = pcall(require, "socket")
+    if not ok or not socket or not socket.tcp then
+        self.scan_status = "標準走査できない: socket不可"
+        UIManager:setDirty(self, "full")
+        return
+    end
+    self.scan = {
+        targets = targets, info = info, index = 1,
+        pending = {}, socket = socket, last_paint = 0,
+    }
+    self.scan_status = string.format(
+        "標準走査中 0/%d（%s/%d%s）", #targets,
+        info.network, info.prefix,
+        info.limited and "、広いため/24に限定" or "")
+    UIManager:setDirty(self, "full")
+    UIManager:scheduleIn(0.1, function() self:_scan_step() end)
+end
+
+function Frame:_cancel_scan(silent)
+    if not self.scan then return end
+    for _, entry in ipairs(self.scan.pending) do
+        pcall(function() entry.sock:close() end)
+    end
+    self.scan = nil
+    if not silent then
+        self.scan_status = "標準走査を中止した。"
+            .. "機器一覧は中止時点のARPのままである。"
+        UIManager:setDirty(self, "full")
+    end
+end
+
+function Frame:_scan_step()
+    local scan = self.scan
+    if not scan then return end
+    local ok, err = pcall(function()
+        local socket = scan.socket
+        local now = socket.gettime and socket.gettime()
+            or os.time()
+        while #scan.pending < SCAN_IN_FLIGHT
+                and scan.index <= #scan.targets do
+            local ip = scan.targets[scan.index]
+            scan.index = scan.index + 1
+            local tcp = socket.tcp()
+            if tcp then
+                tcp:settimeout(0)
+                local connected, cerr = tcp:connect(ip, SCAN_PORT)
+                if connected then
+                    tcp:close()
+                elseif cerr == "timeout"
+                        or cerr == "Operation already in progress" then
+                    scan.pending[#scan.pending + 1] = {
+                        sock = tcp,
+                        deadline = now + SCAN_TIMEOUT,
+                    }
+                else
+                    -- Refused etc.: the host answered ARP, which
+                    -- is all this scan needs.
+                    tcp:close()
+                end
+            end
+        end
+        if #scan.pending > 0 then
+            local socks, by_sock = {}, {}
+            for _, entry in ipairs(scan.pending) do
+                socks[#socks + 1] = entry.sock
+                by_sock[entry.sock] = entry
+            end
+            local _, writable = socket.select(nil, socks, 0.2)
+            local done = {}
+            if writable then
+                for _, sock in ipairs(writable) do
+                    done[sock] = true
+                end
+            end
+            now = socket.gettime and socket.gettime() or os.time()
+            local kept = {}
+            for _, entry in ipairs(scan.pending) do
+                if done[entry.sock] or now >= entry.deadline then
+                    pcall(function() entry.sock:close() end)
+                else
+                    kept[#kept + 1] = entry
+                end
+            end
+            scan.pending = kept
+        end
+    end)
+    if not ok then
+        logger.warn("netprobe scan failed:", err)
+        self:_cancel_scan(true)
+        self.scan_status = "標準走査に失敗した: " .. tostring(err)
+        UIManager:setDirty(self, "full")
+        return
+    end
+    if scan.index > #scan.targets and #scan.pending == 0 then
+        self:_finish_scan()
+        return
+    end
+    local socket = scan.socket
+    local now = socket.gettime and socket.gettime() or os.time()
+    if now - scan.last_paint >= 1 then
+        scan.last_paint = now
+        self.scan_status = string.format(
+            "標準走査中 %d/%d（%s/%d%s）",
+            math.min(scan.index - 1, #scan.targets),
+            #scan.targets, scan.info.network,
+            scan.info.prefix,
+            scan.info.limited and "、広いため/24に限定" or "")
+        UIManager:setDirty(self, "full")
+    end
+    UIManager:scheduleIn(0.05, function() self:_scan_step() end)
+end
+
+function Frame:_finish_scan()
+    local scan = self.scan
+    self.scan = nil
+    local added = 0
+    if self.snapshot then
+        added = Core.merge_arp(self.snapshot,
+            read_file("/proc/net/arp"), "standard_scan")
+        self.snapshot.scan = {
+            profile = "標準",
+            network = scan.info.network .. "/"
+                .. tostring(scan.info.prefix),
+            targets = #scan.targets,
+            limited_to_24 = scan.info.limited or nil,
+            finished_at = os.date("%Y-%m-%d %H:%M:%S"),
+        }
+        self.snapshot.note =
+            "機器一覧は観測できた範囲（ARP＋標準走査）であり、"
+            .. "完全な一覧ではない。スリープ中の機器、"
+            .. "クライアント分離や別VLANの機器は"
+            .. "現れない場合がある。"
+    end
+    self.device_page = 1
+    self.scan_status = string.format(
+        "標準走査が終わった。観測 %d 件（新規 %d 件）。",
+        self.snapshot and #self.snapshot.devices or 0, added)
+    UIManager:setDirty(self, "full")
 end
 
 function Frame:_paint_overview(bb, L)
@@ -376,22 +597,30 @@ function Frame:_paint_devices(bb, L)
             math.floor(32 * L.scale), false, DARK_GRAY)
         return
     end
-    draw_text(bb, string.format("観測できた機器 %d 件",
-        #snap.devices), L.margin, y,
+    local per_page = 8
+    local pages = math.max(1,
+        math.ceil(#snap.devices / per_page))
+    if self.device_page > pages then
+        self.device_page = pages
+    end
+    if self.device_page < 1 then self.device_page = 1 end
+    local title = string.format("観測できた機器 %d 件",
+        #snap.devices)
+    if pages > 1 then
+        title = title .. string.format("（%d/%dページ）",
+            self.device_page, pages)
+    end
+    draw_text(bb, title, L.margin, y,
         math.floor(27 * L.scale), true, BLACK)
     y = y + math.floor(64 * L.scale)
     local row_h = math.floor(88 * L.scale)
-    for _, d in ipairs(snap.devices) do
-        if y + row_h > L.content_h - math.floor(220 * L.scale) then
-            draw_text(bb, "…（続きはエクスポートで確認）",
-                L.margin, y, math.floor(24 * L.scale),
-                false, DARK_GRAY)
-            y = y + math.floor(56 * L.scale)
-            break
-        end
-        local title = d.ip
+    local first = (self.device_page - 1) * per_page + 1
+    local last = math.min(#snap.devices, first + per_page - 1)
+    for i = first, last do
+        local d = snap.devices[i]
+        local line = d.ip
             .. (d.role and ("　" .. d.role) or "")
-        draw_fit(bb, title, L.margin, y,
+        draw_fit(bb, line, L.margin, y,
             L.w - 2 * L.margin, math.floor(30 * L.scale),
             true, BLACK)
         draw_fit(bb, d.mac or "MAC不明",
@@ -403,12 +632,36 @@ function Frame:_paint_devices(bb, L)
             L.w - 2 * L.margin, 1, LIGHT_GRAY)
     end
     y = y + math.floor(12 * L.scale)
-    draw_text(bb, "ARPキャッシュで観測できた範囲のみ。",
-        L.margin, y, math.floor(22 * L.scale), false, DARK_GRAY)
-    draw_text(bb, "スリープ中の機器等は現れない場合がある。",
-        L.margin, y + math.floor(38 * L.scale),
-        math.floor(22 * L.scale), false, DARK_GRAY)
-    y = y + math.floor(92 * L.scale)
+    if self.scan_status then
+        draw_fit(bb, self.scan_status, L.margin, y,
+            L.w - 2 * L.margin, math.floor(22 * L.scale),
+            false, DARK_GRAY)
+        y = y + math.floor(76 * L.scale)
+    else
+        draw_text(bb, "ARPで観測できた範囲のみ。標準走査で",
+            L.margin, y, math.floor(22 * L.scale),
+            false, DARK_GRAY)
+        draw_text(bb, "サブネット内へ接続を試みて集め直せる。",
+            L.margin, y + math.floor(38 * L.scale),
+            math.floor(22 * L.scale), false, DARK_GRAY)
+        y = y + math.floor(92 * L.scale)
+    end
+    y = self:_action_button(bb, L, y,
+        self.scan and "標準走査を中止" or "標準走査",
+        function() self:request_scan() end, not self.scan)
+    if pages > 1 then
+        y = self:_half_buttons(bb, L, y, "前へ", function()
+            if self.device_page > 1 then
+                self.device_page = self.device_page - 1
+                UIManager:setDirty(self, "full")
+            end
+        end, "次へ", function()
+            if self.device_page < pages then
+                self.device_page = self.device_page + 1
+                UIManager:setDirty(self, "full")
+            end
+        end)
+    end
     self:_action_button(bb, L, y, "再読み込み", function()
         self.status = "取得しています…"
         self.snapshot = nil
@@ -428,7 +681,7 @@ function Frame:_paint_export(bb, L)
         L.margin, y, L.w - 2 * L.margin,
         math.floor(28 * L.scale), false, DARK_GRAY)
     y = y + math.floor(96 * L.scale)
-    local function do_export(mask)
+    local function do_export()
         return function()
             if not self.snapshot then
                 self.status = "先に概要を取得してほしい。"
@@ -436,7 +689,7 @@ function Frame:_paint_export(bb, L)
                 return
             end
             local written, dir_or_path =
-                export_snapshot(self.snapshot, mask)
+                export_snapshot(self.snapshot)
             if written then
                 self.status = "保存した:\n"
                     .. table.concat(written, "\n")
@@ -449,7 +702,7 @@ function Frame:_paint_export(bb, L)
         end
     end
     y = self:_action_button(bb, L, y, "エクスポート",
-        do_export(false), true)
+        do_export(), true)
     draw_text(bb, "IP・MAC・SSIDを含み得るため、",
         L.margin, y, math.floor(22 * L.scale), false, DARK_GRAY)
     draw_text(bb, "そのまま外部へ共有しないこと。",

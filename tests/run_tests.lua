@@ -98,7 +98,7 @@ eq("meta version none", Update.meta_version("return {}"), nil)
 -- Phase 0 device outputs.
 for _, fn in ipairs({ "parse_ip_addr", "parse_arp",
     "parse_iw_link", "parse_wpa_status", "subnet",
-    "is_private_ipv4", "build_snapshot", "mask_mac",
+    "is_private_ipv4", "build_snapshot", "scan_targets", "merge_arp",
     "export_csv", "export_json", "export_markdown" }) do
     check("Core." .. fn .. " defined",
         type(Core[fn]) == "function")
@@ -178,24 +178,71 @@ eq("gateway role", snapshot.devices[1].role, "ゲートウェイ")
 eq("self role", snapshot.devices[2].role, "Kindle（この端末）")
 eq("dhcp unknown", snapshot.overview.dhcp_server, nil)
 
-local csv = Core.export_csv(snapshot, false)
+local csv = Core.export_csv(snapshot)
 check("csv has gateway", csv:find("192.168.1.1", 1, true) ~= nil)
 check("csv BOM", csv:sub(1, 3) == "\239\187\191")
-local csv_masked = Core.export_csv(snapshot, true)
-check("csv masked mac",
-    csv_masked:find("11:22:33:xx:xx:xx", 1, true) ~= nil)
-check("csv masked hides full mac",
-    csv_masked:find("11:22:33:44:55:66", 1, true) == nil)
-local json = Core.export_json(snapshot, false)
+local json = Core.export_json(snapshot)
 check("json schema", json:find('"schema_version": 1', 1, true)
     ~= nil)
 check("json ssid", json:find("example-net", 1, true) ~= nil)
-local json_masked = Core.export_json(snapshot, true)
-check("json masked ssid",
-    json_masked:find("example-net", 1, true) == nil)
-local md = Core.export_markdown(snapshot, false)
+local md = Core.export_markdown(snapshot)
 check("md overview", md:find("## 概要", 1, true) ~= nil)
 check("md dhcp unknown", md:find("DHCPサーバー", 1, true) ~= nil)
+
+-- Standard scan targets: private only, wider than /22 narrowed.
+local targets, info = Core.scan_targets("192.168.1.50", 24)
+eq("scan /24 count", #targets, 253)
+eq("scan /24 network", info.network, "192.168.1.0")
+check("scan excludes self", (function()
+    for _, t in ipairs(targets) do
+        if t == "192.168.1.50" then return false end
+    end
+    return true
+end)())
+local wide, wide_info = Core.scan_targets("10.0.5.50", 8)
+eq("scan wide limited count", #wide, 253)
+eq("scan wide limited prefix", wide_info.prefix, 24)
+check("scan wide limited flag", wide_info.limited)
+eq("scan public refused",
+    Core.scan_targets("8.8.8.8", 24), nil)
+eq("scan cgnat refused",
+    Core.scan_targets("100.70.1.2", 10), nil)
+eq("scan loopback refused",
+    Core.scan_targets("127.0.0.1", 8), nil)
+eq("scan /32 refused",
+    Core.scan_targets("192.168.1.50", 32), nil)
+
+-- Merge after scan: complete entries only, roles kept.
+local merged = Core.build_snapshot{
+    ip_addr = "3: wlan0: <UP> mtu 1500\n"
+        .. "    link/ether aa:bb:cc:dd:ee:ff"
+        .. " brd ff:ff:ff:ff:ff:ff\n"
+        .. "    inet 192.168.1.50/24"
+        .. " brd 192.168.1.255 scope global wlan0",
+    arp = "192.168.1.1 0x1 0x2 11:22:33:44:55:66 * wlan0\n"
+        .. "192.168.1.99 0x1 0x0 00:00:00:00:00:00 * wlan0",
+    route = "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0"
+        .. "\t00000000\t0\t0\t0",
+    now_str = "2026-12-18 16:00:00 +0900",
+}
+eq("pre-merge devices", #merged.devices, 3)
+local added = Core.merge_arp(merged, table.concat({
+    "192.168.1.1 0x1 0x2 11:22:33:44:55:66 * wlan0",
+    "192.168.1.20 0x1 0x2 22:33:44:55:66:77 * wlan0",
+    "192.168.1.99 0x1 0x0 00:00:00:00:00:00 * wlan0",
+}, "\n"), "standard_scan")
+eq("merge added", added, 1)
+eq("merge devices", #merged.devices, 3)
+eq("merge gateway role kept", merged.devices[1].role,
+    "ゲートウェイ")
+eq("merge new device", merged.devices[2].ip, "192.168.1.20")
+check("merge method recorded", (function()
+    for _, m in ipairs(merged.devices[2].methods) do
+        if m == "standard_scan" then return true end
+    end
+    return false
+end)())
+
 
 if failures > 0 then
     print(failures .. " failures")
