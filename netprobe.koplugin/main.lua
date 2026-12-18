@@ -756,7 +756,11 @@ function NetProbe:init()
 end
 
 function NetProbe:show_frame()
-    local frame = Frame:new{
+    -- Declare first: a closure inside the initializer would see
+    -- the global `frame` (nil), not this local, and closing
+    -- would silently do nothing.
+    local frame
+    frame = Frame:new{
         plugin = self,
         on_close = function()
             UIManager:close(frame)
