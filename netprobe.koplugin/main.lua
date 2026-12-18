@@ -1,55 +1,54 @@
 --[[--
 Kindle NetProbe.
 
-LAN inventory from the Kindle itself: overview of the current
-network (SSID, IP, gateway, DNS, signal), devices observed in the
-ARP cache, and CSV / JSON / Markdown export to documents/netprobe/.
-The Phase 0 capability probe remains in the menu. No settings are
-changed and no Wi-Fi credentials are read.
-
-Self-update: menu item checks GitHub Releases of the public
-repository, downloads netprobe.koplugin.zip, verifies the extracted
-version is newer, then swaps the plugin folder keeping the previous
-version as netprobe.koplugin.bak. A KOReader restart applies it.
+Full-screen Japanese UI for LAN inventory from the Kindle itself:
+overview of the current network, devices observed in the ARP
+cache, and CSV / JSON / Markdown export to documents/netprobe/.
+No settings are changed and no Wi-Fi credentials are read. The
+Phase 0 capability probe was removed in v0.2.0 after its findings
+were recorded in SPEC.md section 8.
 --]]--
 
+local Blitbuffer = require("ffi/blitbuffer")
+local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local Device = require("device")
-local ConfirmBox = require("ui/widget/confirmbox")
+local Font = require("ui/font")
+local Geom = require("ui/geometry")
 local InfoMessage = require("ui/widget/infomessage")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
 local _ = require("gettext")
 
--- Internal modules must be required while main.lua loads, and carry
--- the netprobe_ prefix: package.loaded is shared across plugins, so
--- a generic module name collides with other plugins (astroframe /
--- iscremote lesson, 2026-12-17).
-local Probe = require("netprobe_probe")
-local Update = require("netprobe_update")
 local Core = require("netprobe_core")
+local Update = require("netprobe_update")
 
-local VERSION = Probe.VERSION
+local Screen = Device.screen
+local VERSION = Core.VERSION
 
-local NetProbe = WidgetContainer:extend{
-    name = "netprobe",
-    is_doc_only = false,
+local BLACK = Blitbuffer.COLOR_BLACK
+local WHITE = Blitbuffer.COLOR_WHITE
+local GRAY = Blitbuffer.COLOR_GRAY or Blitbuffer.COLOR_DARK_GRAY
+    or BLACK
+local LIGHT_GRAY = Blitbuffer.COLOR_LIGHT_GRAY or GRAY
+local DARK_GRAY = Blitbuffer.COLOR_DARK_GRAY or GRAY
+
+local TABS = {
+    { id = "overview", label = "概要" },
+    { id = "devices", label = "機器" },
+    { id = "export", label = "出力" },
+    { id = "settings", label = "設定" },
+    { id = "close", label = "閉じる" },
 }
 
-function NetProbe:init()
-    if self.ui and self.ui.menu then
-        self.ui.menu:registerToMainMenu(self)
-    end
-end
-
 --------------------------------------------------------------------------
--- Device-side runners injected into Probe.collect
+-- Device access
 --------------------------------------------------------------------------
 
 local function make_runner()
-    -- Prefix with timeout when available so a hanging command
-    -- cannot freeze the UI; each command gets at most 4 seconds.
     local has_timeout = false
     local ok, pipe = pcall(io.popen,
         "command -v timeout 2>/dev/null")
@@ -64,201 +63,500 @@ local function make_runner()
             .. "sh -c '" .. inner .. "'"
             .. " 2>&1; echo; echo __NETPROBE_EXIT__:$?"
         local ok2, p = pcall(io.popen, full)
-        if not ok2 or not p then return nil, false end
+        if not ok2 or not p then return nil end
         local out = p:read("*a") or ""
         p:close()
-        local body, code = out:match(
-            "^(.*)\n__NETPROBE_EXIT__:(%d+)%s*$")
-        if not body then
-            body, code = out:match(
-                "^__NETPROBE_EXIT__:(%d+)%s*$"), nil
-            if body then
-                code, body = body, ""
-            else
-                return Probe.trim(out), true
-            end
-        end
-        code = tonumber(code)
-        body = Probe.trim(body)
-        if code and code ~= 0 then
-            -- Keep the error text: which properties/commands fail,
-            -- and how, is the Phase 0 finding. But a bare failure
-            -- with no output counts as not obtainable.
-            if body then
-                return body .. "\n[exit " .. code .. "]", false
-            end
-            return nil, false
-        end
-        return body, true
+        local body = out:match("^(.*)\n__NETPROBE_EXIT__:%d+%s*$")
+        if not body then return Core.trim(out) end
+        body = Core.trim(body)
+        if Core.is_error_body(body) then return nil end
+        return body
     end
 end
 
 local function read_file(path)
-    local ok, content = pcall(function()
-        local f = io.open(path, "rb")
-        if not f then return nil end
-        local data = f:read("*a")
-        f:close()
-        return data
-    end)
-    if not ok then return nil end
-    return content
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local text = f:read("*a")
+    f:close()
+    return text
 end
 
-local function socket_info()
-    local ok, socket = pcall(require, "socket")
-    if not ok or type(socket) ~= "table" then
-        return nil
-    end
-    local parts = {}
-    parts[#parts + 1] = "socket._VERSION="
-        .. tostring(socket._VERSION)
-    for _, name in ipairs({ "tcp", "udp", "select", "gettime",
-        "connect", "bind" }) do
-        parts[#parts + 1] = name .. "="
-            .. type(socket[name])
-    end
-    if type(socket.dns) == "table" then
-        for _, name in ipairs({ "gethostname", "toip",
-            "tohostname", "getaddrinfo", "getnameinfo" }) do
-            parts[#parts + 1] = "dns." .. name .. "="
-                .. type(socket.dns[name])
-        end
-        local ok2, host = pcall(socket.dns.gethostname)
-        parts[#parts + 1] = "dns.gethostname()="
-            .. (ok2 and tostring(host) or "error")
-    else
-        parts[#parts + 1] = "dns=" .. type(socket.dns)
-    end
-    -- Can we create UDP/TCP sockets and set broadcast? No packets
-    -- are sent here.
-    local ok3, udp = pcall(socket.udp)
-    if ok3 and udp then
-        local okb, bres = pcall(udp.setsockname, udp, "*", 0)
-        parts[#parts + 1] = "udp bind="
-            .. (okb and tostring(bres) or "error")
-        local ok4, res = pcall(udp.setoption, udp,
-            "broadcast", true)
-        parts[#parts + 1] = "udp broadcast option="
-            .. (ok4 and tostring(res) or "error")
-        local ok5, mres = pcall(udp.setoption, udp,
-            "ip-add-membership",
-            { multiaddr = "224.0.0.251", interface = "*" })
-        parts[#parts + 1] = "udp multicast join="
-            .. (ok5 and tostring(mres) or "error")
-        udp:close()
-    else
-        parts[#parts + 1] = "udp create=error"
-    end
-    return table.concat(parts, "\n")
-end
-
-local function device_facts()
-    local facts = {}
-    local function add(label, value)
-        facts[#facts + 1] = {
-            label = label,
-            value = value and tostring(value) or nil,
-        }
-    end
-    add("netprobe", "v" .. VERSION)
-    local ok, version = pcall(require, "version")
-    local koreader = nil
-    if ok and type(version) == "table"
-        and version.getShortVersion then
-        local ok2, v = pcall(function()
-            return version:getShortVersion()
-        end)
-        if ok2 then koreader = v end
-    elseif ok and type(version) == "string" then
-        koreader = version
-    end
-    add("KOReader", koreader)
-    add("Device.model", Device.model)
-    add("Device.firmware_rev", Device.firmware_rev)
-    add("screen", string.format("%dx%d",
-        Device.screen:getWidth(), Device.screen:getHeight()))
-    add("data dir", DataStorage:getFullDataDir())
-    return facts
-end
-
---------------------------------------------------------------------------
--- Report output
---------------------------------------------------------------------------
-
--- documents/netprobe/ next to the koreader folder, visible over
--- USB (same convention as astroframe photos).
+-- documents/netprobe/ next to the koreader folder, visible over USB.
 local function output_dir()
-    local data_dir = DataStorage:getFullDataDir()
-    local root = data_dir:gsub("/koreader$", "")
+    local root = DataStorage:getFullDataDir():gsub("/koreader$", "")
     return root .. "/documents/netprobe"
 end
 
 local function ensure_dir(dir)
-    -- mkdir -p through the shell; lfs may not be loaded here.
     os.execute("mkdir -p '" .. dir:gsub("'", "'\\''") .. "'")
 end
 
-function NetProbe:run_probe(active)
-    UIManager:show(InfoMessage:new{
-        text = active
-            and "プローブ実行中（ping / nslookup を含む）…"
-            or "プローブ実行中…",
-        timeout = 2,
-    })
-    -- Let the message paint before the synchronous collection.
-    UIManager:scheduleIn(0.3, function()
-        local ok, report, summary = pcall(function()
-            return Probe.collect{
-                run = make_runner(),
-                read_file = read_file,
-                active = active,
-                now_str = os.date("%Y-%m-%d %H:%M:%S %z"),
-                extra = device_facts(),
-                socket_info = socket_info(),
-            }
-        end)
-        if not ok then
-            logger.warn("netprobe: probe failed:", report)
-            UIManager:show(InfoMessage:new{
-                text = "プローブに失敗した。\n" .. tostring(report),
-            })
-            return
-        end
-        local dir = output_dir()
-        ensure_dir(dir)
-        local name = "probe_" .. os.date("%Y%m%d-%H%M%S")
-            .. (active and "_active" or "") .. ".txt"
-        local path = dir .. "/" .. name
-        local f = io.open(path, "wb")
-        if not f then
-            UIManager:show(InfoMessage:new{
-                text = "保存できなかった: " .. path,
-            })
-            return
-        end
-        f:write(report)
-        f:close()
-        logger.info("netprobe: wrote", path)
-        UIManager:show(InfoMessage:new{
-            text = string.format(
-                "プローブ完了\n取得 %d 件 / 取得不可 %d 件\n"
-                .. "ゲートウェイ: %s\nDNS: %s\n\n保存先:\n%s\n\n"
-                .. "USBで取り出して、このファイルを見せてほしい。"
-                .. "IP・MAC・SSIDを含み得るため、そのまま"
-                .. "外部へ共有しないこと。",
-                summary.ok, summary.ng,
-                summary.gateway or "不明",
-                #summary.dns > 0
-                    and table.concat(summary.dns, ", ")
-                    or "不明",
-                path),
-        })
-    end)
+local function collect_snapshot()
+    local run = make_runner()
+    local resolv = {}
+    for _, path in ipairs({ "/tmp/resolv.conf",
+        "/etc/resolv.conf", "/var/run/resolv.conf" }) do
+        resolv[path] = read_file(path)
+    end
+    return Core.build_snapshot{
+        ip_addr = run("ip addr"),
+        iw_link = run("iw wlan0 link"),
+        wpa_status = run("wpa_cli status"),
+        arp = read_file("/proc/net/arp"),
+        route = read_file("/proc/net/route"),
+        resolv = resolv,
+        lipc_state = run(
+            "lipc-get-prop -s com.lab126.wifid cmState"),
+        lipc_signal = run(
+            "lipc-get-prop -s com.lab126.wifid signalStrength"),
+        now_str = os.date("%Y-%m-%d %H:%M:%S"),
+    }
 end
 
+local function export_snapshot(snapshot, mask)
+    local dir = output_dir()
+    ensure_dir(dir)
+    local stamp = os.date("%Y%m%d-%H%M%S")
+        .. (mask and "_masked" or "")
+    local files = {
+        { name = "netprobe_" .. stamp .. ".csv",
+          body = Core.export_csv(snapshot, mask) },
+        { name = "netprobe_" .. stamp .. ".json",
+          body = Core.export_json(snapshot, mask) },
+        { name = "netprobe_" .. stamp .. ".md",
+          body = Core.export_markdown(snapshot, mask) },
+    }
+    local written = {}
+    for _, file in ipairs(files) do
+        local path = dir .. "/" .. file.name
+        local f = io.open(path, "wb")
+        if not f then return nil, path end
+        f:write(file.body)
+        f:close()
+        written[#written + 1] = file.name
+    end
+    return written, dir
+end
 
 --------------------------------------------------------------------------
+-- Drawing helpers
+--------------------------------------------------------------------------
+
+local function draw_text(bb, text, x, y, size, bold, color)
+    local face = Font:getFace(bold and "tfont" or "cfont", size)
+    local w = TextWidget:new{
+        text = text, face = face, fgcolor = color or BLACK,
+    }
+    local dimen = w:getSize()
+    w:paintTo(bb, x, y)
+    if w.free then w:free() end
+    return dimen
+end
+
+local function text_dimen(text, size, bold)
+    local face = Font:getFace(bold and "tfont" or "cfont", size)
+    local w = TextWidget:new{ text = text, face = face }
+    local dimen = w:getSize()
+    if w.free then w:free() end
+    return dimen
+end
+
+local function draw_centered(bb, text, cx, y, size, bold, color)
+    local dimen = text_dimen(text, size, bold)
+    draw_text(bb, text, math.floor(cx - dimen.w / 2), y,
+        size, bold, color)
+    return dimen
+end
+
+-- Shrink until the text fits max_w (font points render larger in
+-- pixels on this panel; measuring is the only safe way).
+local function draw_fit(bb, text, x, y, max_w, size, bold, color,
+                        centered_cx)
+    while size > 10 do
+        local dimen = text_dimen(text, size, bold)
+        if dimen.w <= max_w then
+            local dx = centered_cx
+                and math.floor(centered_cx - dimen.w / 2) or x
+            draw_text(bb, text, dx, y, size, bold, color)
+            return dimen
+        end
+        size = math.floor(size * 0.9)
+    end
+    return draw_text(bb, text, x, y, size, bold, color)
+end
+
+local function draw_button(bb, rect, label, scale, filled)
+    if filled then
+        bb:paintRect(rect.x, rect.y, rect.w, rect.h, BLACK)
+    else
+        bb:paintRect(rect.x, rect.y, rect.w, 3, BLACK)
+        bb:paintRect(rect.x, rect.y + rect.h - 3, rect.w, 3, BLACK)
+        bb:paintRect(rect.x, rect.y, 3, rect.h, BLACK)
+        bb:paintRect(rect.x + rect.w - 3, rect.y, 3, rect.h, BLACK)
+    end
+    local size = math.floor(30 * scale)
+    local dimen = text_dimen(label, size, true)
+    draw_fit(bb, label, rect.x, rect.y
+        + math.floor((rect.h - dimen.h) / 2),
+        rect.w - math.floor(24 * scale), size, true,
+        filled and WHITE or BLACK, rect.x + rect.w / 2)
+end
+
+local function in_rect(x, y, rect)
+    return rect and x >= rect.x and x < rect.x + rect.w
+        and y >= rect.y and y < rect.y + rect.h
+end
+
+--------------------------------------------------------------------------
+-- Frame widget (full-screen UI)
+--------------------------------------------------------------------------
+
+local Frame = InputContainer:extend{
+    name = "netprobe_frame",
+    plugin = nil,
+    on_close = nil,
+}
+
+function Frame:init()
+    self.dimen = Geom:new{
+        x = 0, y = 0,
+        w = Screen:getWidth(), h = Screen:getHeight(),
+    }
+    self.tab = "overview"
+    self.snapshot = nil
+    self.status = "取得しています…"
+    self.buttons = {}
+    self:registerTouchZones({
+        {
+            id = "netprobe_tap",
+            ges = "tap",
+            screen_zone = { ratio_x = 0, ratio_y = 0,
+                ratio_w = 1, ratio_h = 1 },
+            handler = function(ges) return self:onTap(ges) end,
+        },
+    })
+    UIManager:scheduleIn(0.3, function() self:refresh_data() end)
+end
+
+-- Layout scaled from the PW3 portrait panel (1072x1448).
+function Frame:_layout()
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    local scale = math.min(w / 1072, h / 1448)
+    local bar_h = math.floor(96 * scale)
+    return {
+        w = w, h = h, scale = scale,
+        bar_h = bar_h, content_h = h - bar_h,
+        margin = math.floor(48 * scale),
+    }
+end
+
+function Frame:refresh_data()
+    local ok, snapshot = pcall(collect_snapshot)
+    if ok and snapshot then
+        self.snapshot = snapshot
+        self.status = nil
+    else
+        logger.warn("netprobe: collect failed:", snapshot)
+        self.status = "取得に失敗した。再読み込みを試してほしい。"
+    end
+    UIManager:setDirty(self, "full")
+end
+
+function Frame:onTap(ges)
+    local L = self:_layout()
+    local x, y = ges.pos.x, ges.pos.y
+    if y >= L.content_h then
+        local idx = math.floor(x / (L.w / #TABS)) + 1
+        local tab = TABS[idx]
+        if not tab then return true end
+        if tab.id == "close" then
+            if self.on_close then self.on_close() end
+        else
+            self.tab = tab.id
+            UIManager:setDirty(self, "full")
+        end
+        return true
+    end
+    for _, button in ipairs(self.buttons) do
+        if in_rect(x, y, button.rect) then
+            button.action()
+            return true
+        end
+    end
+    return true
+end
+
+function Frame:_header(bb, L, title)
+    local y = math.floor(40 * L.scale)
+    draw_text(bb, "NetProbe", L.margin, y,
+        math.floor(30 * L.scale), true, DARK_GRAY)
+    local dimen = text_dimen(title, math.floor(44 * L.scale), true)
+    draw_text(bb, title, L.w - L.margin - dimen.w,
+        y - math.floor(8 * L.scale),
+        math.floor(44 * L.scale), true, BLACK)
+    local line_y = y + math.floor(64 * L.scale)
+    bb:paintRect(L.margin, line_y, L.w - 2 * L.margin, 3, BLACK)
+    return line_y + math.floor(36 * L.scale)
+end
+
+function Frame:_row(bb, L, y, label, value)
+    local label_size = math.floor(28 * L.scale)
+    local value_size = math.floor(32 * L.scale)
+    draw_text(bb, label, L.margin, y, label_size, false, DARK_GRAY)
+    local label_w = math.floor(340 * L.scale)
+    draw_fit(bb, value or "不明", L.margin + label_w, y
+        - math.floor(4 * L.scale),
+        L.w - 2 * L.margin - label_w, value_size, false, BLACK)
+    return y + math.floor(72 * L.scale)
+end
+
+function Frame:_action_button(bb, L, y, label, action, filled)
+    local rect = {
+        x = L.margin, y = y,
+        w = L.w - 2 * L.margin,
+        h = math.floor(104 * L.scale),
+    }
+    draw_button(bb, rect, label, L.scale, filled)
+    self.buttons[#self.buttons + 1] = { rect = rect, action = action }
+    return y + rect.h + math.floor(28 * L.scale)
+end
+
+function Frame:_paint_overview(bb, L)
+    local y = self:_header(bb, L, "概要")
+    local snap = self.snapshot
+    if not snap then
+        draw_centered(bb, self.status or "取得しています…",
+            L.w / 2, y + math.floor(80 * L.scale),
+            math.floor(32 * L.scale), false, DARK_GRAY)
+        return
+    end
+    local o = snap.overview
+    draw_fit(bb, o.ssid or "Wi-Fi未接続", L.margin, y,
+        L.w - 2 * L.margin, math.floor(64 * L.scale), true, BLACK,
+        L.w / 2)
+    y = y + math.floor(120 * L.scale)
+    local state = o.lipc_state == "CONNECTED" and "接続中"
+        or (o.wpa_state == "COMPLETED" and "接続中"
+            or (o.lipc_state or o.wpa_state or "不明"))
+    y = self:_row(bb, L, y, "状態", state)
+    y = self:_row(bb, L, y, "BSSID", o.bssid)
+    y = self:_row(bb, L, y, "この端末のIP",
+        o.ipv4 and (o.ipv4 .. " /" .. tostring(o.prefix)) or nil)
+    y = self:_row(bb, L, y, "MACアドレス", o.mac)
+    y = self:_row(bb, L, y, "サブネット", o.subnet)
+    y = self:_row(bb, L, y, "ゲートウェイ", o.gateway)
+    y = self:_row(bb, L, y, "DNSサーバー",
+        #o.dns > 0 and table.concat(o.dns, "、") or nil)
+    local freq = o.freq_mhz
+        and string.format("%d MHz", o.freq_mhz) or "不明"
+    local signal = o.signal_dbm
+        and string.format("%d dBm", o.signal_dbm) or "不明"
+    if o.signal_lipc then
+        signal = signal .. "（" .. o.signal_lipc .. "）"
+    end
+    y = self:_row(bb, L, y, "周波数", freq)
+    y = self:_row(bb, L, y, "信号強度", signal)
+    y = self:_row(bb, L, y, "送信ビットレート", o.tx_bitrate)
+    y = self:_row(bb, L, y, "暗号方式", o.key_mgmt)
+    y = self:_row(bb, L, y, "DHCPサーバー", "不明（取得不可）")
+    y = self:_row(bb, L, y, "取得日時", snap.generated_at)
+    y = y + math.floor(16 * L.scale)
+    self:_action_button(bb, L, y, "再読み込み", function()
+        self.status = "取得しています…"
+        self.snapshot = nil
+        UIManager:setDirty(self, "full")
+        UIManager:scheduleIn(0.3,
+            function() self:refresh_data() end)
+    end, false)
+end
+
+function Frame:_paint_devices(bb, L)
+    local y = self:_header(bb, L, "機器一覧")
+    local snap = self.snapshot
+    if not snap then
+        draw_centered(bb, self.status or "取得しています…",
+            L.w / 2, y + math.floor(80 * L.scale),
+            math.floor(32 * L.scale), false, DARK_GRAY)
+        return
+    end
+    draw_text(bb, string.format("観測できた機器 %d 件",
+        #snap.devices), L.margin, y,
+        math.floor(32 * L.scale), true, BLACK)
+    y = y + math.floor(76 * L.scale)
+    local row_h = math.floor(104 * L.scale)
+    for _, d in ipairs(snap.devices) do
+        if y + row_h > L.content_h - math.floor(220 * L.scale) then
+            draw_text(bb, "…（続きはエクスポートで確認）",
+                L.margin, y, math.floor(28 * L.scale),
+                false, DARK_GRAY)
+            y = y + math.floor(56 * L.scale)
+            break
+        end
+        local title = d.ip
+            .. (d.role and ("　" .. d.role) or "")
+        draw_fit(bb, title, L.margin, y,
+            L.w - 2 * L.margin, math.floor(36 * L.scale),
+            true, BLACK)
+        draw_fit(bb, d.mac or "MAC不明",
+            L.margin, y + math.floor(52 * L.scale),
+            L.w - 2 * L.margin, math.floor(28 * L.scale),
+            false, DARK_GRAY)
+        y = y + row_h
+        bb:paintRect(L.margin, y - math.floor(14 * L.scale),
+            L.w - 2 * L.margin, 1, LIGHT_GRAY)
+    end
+    y = y + math.floor(12 * L.scale)
+    draw_text(bb, "ARPキャッシュで観測できた範囲のみ。",
+        L.margin, y, math.floor(26 * L.scale), false, DARK_GRAY)
+    draw_text(bb, "スリープ中の機器等は現れない場合がある。",
+        L.margin, y + math.floor(44 * L.scale),
+        math.floor(26 * L.scale), false, DARK_GRAY)
+    y = y + math.floor(108 * L.scale)
+    self:_action_button(bb, L, y, "再読み込み", function()
+        self.status = "取得しています…"
+        self.snapshot = nil
+        UIManager:setDirty(self, "full")
+        UIManager:scheduleIn(0.3,
+            function() self:refresh_data() end)
+    end, false)
+end
+
+function Frame:_paint_export(bb, L)
+    local y = self:_header(bb, L, "エクスポート")
+    draw_fit(bb, "CSV・JSON・Markdownの3形式で保存する。",
+        L.margin, y, L.w - 2 * L.margin,
+        math.floor(30 * L.scale), false, BLACK)
+    y = y + math.floor(64 * L.scale)
+    draw_fit(bb, "保存先: documents/netprobe/",
+        L.margin, y, L.w - 2 * L.margin,
+        math.floor(28 * L.scale), false, DARK_GRAY)
+    y = y + math.floor(96 * L.scale)
+    local function do_export(mask)
+        return function()
+            if not self.snapshot then
+                self.status = "先に概要を取得してほしい。"
+                UIManager:setDirty(self, "full")
+                return
+            end
+            local written, dir_or_path =
+                export_snapshot(self.snapshot, mask)
+            if written then
+                self.status = "保存した:\n"
+                    .. table.concat(written, "\n")
+                    .. "\n保存先: " .. dir_or_path
+            else
+                self.status = "保存できなかった: "
+                    .. tostring(dir_or_path)
+            end
+            UIManager:setDirty(self, "full")
+        end
+    end
+    y = self:_action_button(bb, L, y, "エクスポート",
+        do_export(false), true)
+    y = self:_action_button(bb, L, y,
+        "マスク付きエクスポート", do_export(true), false)
+    draw_text(bb, "IP・MAC・SSIDを含み得るため、",
+        L.margin, y, math.floor(26 * L.scale), false, DARK_GRAY)
+    draw_text(bb, "そのまま外部へ共有しないこと。",
+        L.margin, y + math.floor(44 * L.scale),
+        math.floor(26 * L.scale), false, DARK_GRAY)
+    draw_text(bb, "マスク付きはMAC下位とSSIDを隠す。",
+        L.margin, y + math.floor(88 * L.scale),
+        math.floor(26 * L.scale), false, DARK_GRAY)
+    y = y + math.floor(164 * L.scale)
+    if self.status then
+        for line in (self.status .. "\n"):gmatch("([^\n]*)\n") do
+            draw_fit(bb, line, L.margin, y,
+                L.w - 2 * L.margin, math.floor(28 * L.scale),
+                false, BLACK)
+            y = y + math.floor(48 * L.scale)
+        end
+    end
+end
+
+function Frame:_paint_settings(bb, L)
+    local y = self:_header(bb, L, "設定")
+    y = self:_row(bb, L, y, "バージョン", "v" .. VERSION)
+    y = self:_row(bb, L, y, "ライセンス", "MIT")
+    y = y + math.floor(16 * L.scale)
+    y = self:_action_button(bb, L, y, "アップデート確認",
+        function()
+            if self.plugin then self.plugin:check_update() end
+        end, false)
+    local notes = {
+        "接続中ネットワークの概要と、観測できた",
+        "機器の一覧を表示し、CSV・JSON・Markdownで",
+        "保存する。DHCPサーバーとリース期限は",
+        "この端末では取得できないため「不明」と",
+        "表示する。設定変更は行わず、Wi-Fiの",
+        "資格情報も読まない。",
+    }
+    for _, line in ipairs(notes) do
+        draw_text(bb, line, L.margin, y,
+            math.floor(28 * L.scale), false, DARK_GRAY)
+        y = y + math.floor(52 * L.scale)
+    end
+end
+
+function Frame:_paint_tab_bar(bb, L)
+    local y = L.content_h
+    bb:paintRect(0, y, L.w, 3, BLACK)
+    local tab_w = L.w / #TABS
+    for i, tab in ipairs(TABS) do
+        local x = math.floor((i - 1) * tab_w)
+        if tab.id == self.tab then
+            bb:paintRect(x, y + 3, math.floor(tab_w),
+                L.bar_h - 3, BLACK)
+        end
+        local size = math.floor(32 * L.scale)
+        local dimen = text_dimen(tab.label, size, true)
+        draw_text(bb, tab.label,
+            math.floor(x + (tab_w - dimen.w) / 2),
+            y + math.floor((L.bar_h - dimen.h) / 2),
+            size, true,
+            tab.id == self.tab and WHITE or BLACK)
+    end
+end
+
+function Frame:paintTo(bb, x, y)
+    local ok, err = pcall(function()
+        local L = self:_layout()
+        self.dimen.w, self.dimen.h = L.w, L.h
+        self.buttons = {}
+        bb:paintRect(0, 0, L.w, L.h, WHITE)
+        if self.tab == "devices" then
+            self:_paint_devices(bb, L)
+        elseif self.tab == "export" then
+            self:_paint_export(bb, L)
+        elseif self.tab == "settings" then
+            self:_paint_settings(bb, L)
+        else
+            self:_paint_overview(bb, L)
+        end
+        self:_paint_tab_bar(bb, L)
+    end)
+    if not ok then
+        logger.warn("netprobe: paint failed:", err)
+        pcall(function()
+            local L = self:_layout()
+            bb:paintRect(0, 0, L.w, L.h, WHITE)
+            draw_centered(bb, "NetProbe: 描画エラー", L.w / 2,
+                math.floor(L.h / 2 - 80 * L.scale),
+                math.floor(40 * L.scale), true, BLACK)
+            draw_fit(bb, tostring(err), L.margin,
+                math.floor(L.h / 2), L.w - 2 * L.margin,
+                math.floor(26 * L.scale), false, BLACK, L.w / 2)
+        end)
+    end
+end
+
+--------------------------------------------------------------------------
+local NetProbe = WidgetContainer:extend{
+    name = "netprobe",
+    is_doc_only = false,
+}
+
 -- Self-update (GitHub Releases, public repository, no credentials)
 --------------------------------------------------------------------------
 
@@ -459,155 +757,29 @@ function NetProbe:_apply_update_now(url)
     })
 end
 
-
 --------------------------------------------------------------------------
--- Snapshot (v0.1: overview + ARP devices + export)
+-- Plugin
 --------------------------------------------------------------------------
 
-function NetProbe:collect_snapshot()
-    local run = make_runner()
-    local resolv = {}
-    for _, path in ipairs({ "/tmp/resolv.conf",
-        "/etc/resolv.conf", "/var/run/resolv.conf" }) do
-        resolv[path] = read_file(path)
-    end
-    return Core.build_snapshot{
-        ip_addr = run("ip addr"),
-        iw_link = run("iw wlan0 link"),
-        wpa_status = run("wpa_cli status"),
-        arp = read_file("/proc/net/arp"),
-        route = read_file("/proc/net/route"),
-        resolv = resolv,
-        lipc_state = run(
-            "lipc-get-prop -s com.lab126.wifid cmState"),
-        lipc_signal = run(
-            "lipc-get-prop -s com.lab126.wifid signalStrength"),
-        now_str = os.date("%Y-%m-%d %H:%M:%S %z"),
+function NetProbe:init()
+    self.ui.menu:registerToMainMenu(self)
+end
+
+function NetProbe:show_frame()
+    local frame = Frame:new{
+        plugin = self,
+        on_close = function()
+            UIManager:close(frame)
+        end,
     }
-end
-
-function NetProbe:show_snapshot()
-    UIManager:scheduleIn(0.2, function()
-        local ok, snapshot = pcall(self.collect_snapshot, self)
-        if not ok then
-            UIManager:show(InfoMessage:new{
-                text = "取得に失敗した。\n" .. tostring(snapshot),
-            })
-            return
-        end
-        local text = Core.export_markdown(snapshot, false)
-        local ok_tv, TextViewer = pcall(
-            require, "ui/widget/textviewer")
-        if ok_tv and TextViewer then
-            UIManager:show(TextViewer:new{
-                title = "NetProbe 概要と機器一覧",
-                text = text,
-                justified = false,
-                add_default_buttons = true,
-            })
-        else
-            UIManager:show(InfoMessage:new{ text = text })
-        end
-    end)
-end
-
-function NetProbe:export_snapshot(mask)
-    UIManager:scheduleIn(0.2, function()
-        local ok, snapshot = pcall(self.collect_snapshot, self)
-        if not ok then
-            UIManager:show(InfoMessage:new{
-                text = "取得に失敗した。\n" .. tostring(snapshot),
-            })
-            return
-        end
-        local dir = output_dir()
-        ensure_dir(dir)
-        local stamp = os.date("%Y%m%d-%H%M%S")
-            .. (mask and "_masked" or "")
-        local files = {
-            { name = "netprobe_" .. stamp .. ".csv",
-              body = Core.export_csv(snapshot, mask) },
-            { name = "netprobe_" .. stamp .. ".json",
-              body = Core.export_json(snapshot, mask) },
-            { name = "netprobe_" .. stamp .. ".md",
-              body = Core.export_markdown(snapshot, mask) },
-        }
-        local written = {}
-        for _, file in ipairs(files) do
-            local path = dir .. "/" .. file.name
-            local f = io.open(path, "wb")
-            if not f then
-                UIManager:show(InfoMessage:new{
-                    text = "保存できなかった: " .. path,
-                })
-                return
-            end
-            f:write(file.body)
-            f:close()
-            written[#written + 1] = file.name
-        end
-        logger.info("netprobe: exported", table.concat(written, ", "))
-        UIManager:show(InfoMessage:new{
-            text = string.format(
-                "エクスポート完了（機器 %d 件）\n%s\n\n"
-                .. "保存先: %s\n"
-                .. "IP・MAC・SSIDを含み得るため、そのまま"
-                .. "外部へ共有しないこと。",
-                #snapshot.devices,
-                table.concat(written, "\n"), dir),
-        })
-    end)
+    UIManager:show(frame)
 end
 
 function NetProbe:addToMainMenu(menu_items)
     menu_items.netprobe = {
         text = _("NetProbe"),
         sorting_hint = "more_tools",
-        sub_item_table = {
-            {
-                text = _("概要と機器一覧"),
-                callback = function() self:show_snapshot() end,
-            },
-            {
-                text = _("エクスポート（CSV/JSON/Markdown）"),
-                callback = function()
-                    self:export_snapshot(false)
-                end,
-            },
-            {
-                text = _("マスク付きエクスポート"),
-                callback = function()
-                    self:export_snapshot(true)
-                end,
-            },
-            {
-                text = _("プローブ実行（受動のみ）"),
-                callback = function() self:run_probe(false) end,
-            },
-            {
-                text = _("プローブ実行（ping / nslookup 含む）"),
-                callback = function() self:run_probe(true) end,
-            },
-            {
-                text = _("アップデート確認（v") .. VERSION .. "）",
-                callback = function() self:check_update() end,
-            },
-            {
-                text = _("情報"),
-                callback = function()
-                    UIManager:show(InfoMessage:new{
-                        text = "Kindle NetProbe v" .. VERSION
-                            .. "\n"
-                            .. "接続中ネットワークの概要と観測"
-                            .. "できた機器を一覧化し、CSV/JSON/"
-                            .. "Markdownで documents/netprobe/ "
-                            .. "へ保存する。\n"
-                            .. "設定変更なし、Wi-Fi資格情報は"
-                            .. "読まない。",
-                    })
-                end,
-            },
-        },
+        callback = function() self:show_frame() end,
     }
 end
 

@@ -1,69 +1,37 @@
 # Kindle NetProbe
 
-LAN inventory for a jailbroken Kindle Paperwhite running KOReader:
-what network information the device can see — its own IP, gateway,
-DNS and DHCP-supplied values, and the neighbouring devices it can
-observe — kept as a labelled history with diffs and
-CSV / JSON / Markdown export.
+Jailbreak済みKindle PaperwhiteのKOReaderで動く、LAN棚卸し用プラグインである。接続中ネットワークの概要（SSID、BSSID、自IP、サブネット、ゲートウェイ、DNS、周波数、信号強度、暗号方式）と、ARPキャッシュで観測できた機器の一覧を日本語UIで表示し、CSV・JSON・Markdownでエクスポートできる。
 
-## Status
+## 状態
 
-v0.1.0: overview of the current network (SSID, BSSID, IP, gateway,
-DNS, signal), devices observed in the ARP cache, and
-CSV / JSON / Markdown export (with a masked variant) to
-`documents/netprobe/` on the device. The Phase 0 capability probe
-remains in the menu; its on-device findings are recorded in
-[SPEC.md](SPEC.md) section 8. History, diff, labels and active
-discovery are specified but not yet implemented. DHCP server and
-lease time are not obtainable on this device and are reported as
-unknown.
+v0.2.0。全画面の日本語UI（概要／機器／出力／設定のタブ）を実装し、Phase 0プローブは削除した。プローブの実機結果は [SPEC.md](SPEC.md) 第8節に記録してある。履歴・差分・ラベル・能動探索は仕様のみで未実装である。DHCPサーバーとリース期限はこの端末では取得できないため「不明」と表示する。
 
-## Install the probe
+機器一覧は観測できた範囲であり、完全な一覧ではない。スリープ中の機器、クライアント分離や別VLANの機器は現れない場合がある。
 
-1. Copy the `netprobe.koplugin` folder into `koreader/plugins/` on
-   the Kindle.
-2. Restart KOReader.
-3. With Wi-Fi connected, open the menu **NetProbe** for the
-   overview, export, probe and update items. See
-   [README-PROBE.md](README-PROBE.md) for the probe procedure
-   (Japanese).
+## 使い方
 
-Self-update is built in: the menu item **アップデート確認** checks
-GitHub Releases of this repository, downloads the
-`netprobe.koplugin.zip` asset, verifies the extracted version is
-newer, and swaps the plugin folder, keeping the previous version as
-`netprobe.koplugin.bak`. Restart KOReader to apply. Releases must
-attach an asset named exactly `netprobe.koplugin.zip` containing the
-`netprobe.koplugin` folder.
+1. `netprobe.koplugin` フォルダをKindleの `koreader/plugins/` へ入れる。
+2. KOReaderを再起動する。
+3. Wi-Fi接続状態で、メニュー「NetProbe」を開く。概要が表示され、下部のタブで機器一覧・エクスポート・設定へ切り替えられる。
 
-The passive probe sends no network traffic. The active variant pings
-the gateway and DNS server three times each and runs one nslookup.
-Nothing changes device settings, and Wi-Fi credentials are never read.
+エクスポートは `documents/netprobe/` へCSV・JSON・Markdownの3形式で保存される。マスク付きはMACアドレス下位とSSIDを隠す。
 
-## Privacy
+自己アップデートは設定タブの「アップデート確認」から行う。このリポジトリのGitHub Releasesを確認し、アセット `netprobe.koplugin.zip` を取得して、展開した版数が新しい場合のみ入れ替える。旧版は `netprobe.koplugin.bak` に保持し、反映にはKOReader再起動が必要である。リリース作成時はアセット名を `netprobe.koplugin.zip` に固定し、Latestにすること。
 
-Probe reports and exports contain IP addresses, MAC addresses and
-possibly the SSID of a real network. They are written only to the
-device, are never uploaded by this plugin, and must not be committed
-to this repository or shared as-is. `.gitignore` excludes report and
-export filenames as a guardrail, but the responsibility stays with
-whoever handles the files.
+設定変更は行わず、Wi-Fiの資格情報も読まない。
 
-Only scan networks you administer or have permission to scan. The
-planned discovery features are limited to private / link-local
-address ranges, do not attempt authentication, and do not perform
-vulnerability checks.
+## プライバシー
 
-## Layout
+エクスポートには実ネットワークのIPアドレス、MACアドレス、SSIDが含まれ得る。保存先は端末内のみで、このプラグインが外部へ送信することはない。リポジトリへコミットしたり、そのまま外部へ共有したりしないこと。`.gitignore` でエクスポートファイル名を除外しているが、扱う側の責任が前提である。
 
-- `netprobe.koplugin/` — the KOReader plugin (`main.lua` UI,
-  `netprobe_probe.lua` pure collection logic with injectable
-  command/file runners)
-- `tests/run_tests.lua` — host-side unit tests for the pure logic
-  (`lua tests/run_tests.lua`, Lua 5.1 / LuaJIT, no KOReader needed)
-- `SPEC.md` — specification and decision record (Japanese)
-- `README-PROBE.md` — Phase 0 probe procedure (Japanese)
+走査は、自分が管理する、または許可を得たネットワークに限ること。今後実装する探索機能はプライベート／リンクローカル範囲に限定し、認証試行や脆弱性検査は行わない。
 
-## License
+## 構成
 
-MIT License. See [LICENSE](LICENSE).
+- `netprobe.koplugin/` — KOReaderプラグイン（`main.lua` 日本語UI、`netprobe_core.lua` 純粋ロジック、`netprobe_update.lua` 自己アップデート判定）
+- `tests/run_tests.lua` — ホスト側単体テスト（`lua tests/run_tests.lua`、Lua 5.1／LuaJIT、KOReader不要）
+- `SPEC.md` — 仕様書と決定記録
+
+## ライセンス
+
+MIT License。[LICENSE](LICENSE) を参照。

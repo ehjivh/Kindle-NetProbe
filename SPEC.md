@@ -2,7 +2,7 @@
 
 - 対象: Kindle Paperwhite（第7世代／PW3、FW 5.16.2.1.1、KOReader v2026.07.1）で実証し、他の KOReader 対応 Kindle でも壊れないこと
 - 形態: astroframe / iscremote とは独立した KOReader プラグイン `netprobe.koplugin`
-- 状態: D-01〜D-08 は提案既定値で決定（2026-12-18）。Phase 0 プローブ v0.0.1 を実機実行し結果を回収済み（2026-12-18、V-01 は第8節）。v0.1.0 で概要・ARP機器一覧・エクスポートを実装した。リポジトリは public の `ehjivh/Kindle-NetProbe` を使う（2026-12-18決定）。プローブ結果やエクスポートなど実ネットワークのデータはリポジトリへ入れない
+- 状態: D-01〜D-08 は提案既定値で決定（2026-12-18）。Phase 0 プローブ v0.0.1 を実機実行し結果を回収済み（2026-12-18、V-01 は第8節）。v0.1.0 で概要・ARP機器一覧・エクスポートを実装し、v0.2.0 で全画面の日本語UI（概要／機器／出力／設定）へ改め、Phase 0 プローブは削除した（2026-12-18決定）。リポジトリは public の `ehjivh/Kindle-NetProbe` を使う（2026-12-18決定）。プローブ結果やエクスポートなど実ネットワークのデータはリポジトリへ入れない
 - 作成日: 2026-12-18
 
 ## 1. 目的
@@ -137,11 +137,11 @@ ICMP ping は LuaSocket から直接送れず、busybox `ping` の逐次実行�
 | ARPテーブル | 可 | `/proc/net/arp`、`ip neigh`、`arp -an`。プローブ時点ではゲートウェイのみが載っていた |
 | ping・nslookup | 可 | ゲートウェイ／DNSへの ping は成功（応答時間は数ms〜数百msとばらつく）。`nslookup` は DNS サーバー名も返す |
 | IPv6 | 不可 | `/proc/net/if_inet6` と `/proc/net/ipv6_route` が無く、`ip -6 route` は IPv4 のルートを返す |
-| LuaSocket | 可 | 3.1.0。tcp/udp/select、dns.gethostname/toip/tohostname/getaddrinfo/getnameinfo あり。UDP の broadcast オプションは未bind状態では nil が返ったため、bind 後の再確認を v0.1.0 のプローブに入れた |
+| LuaSocket | 可 | 3.1.0。tcp/udp/select、dns.gethostname/toip/tohostname/getaddrinfo/getnameinfo あり。UDP の broadcast オプションは未bind状態では nil が返ったため、bind 後の再確認は未実施である |
 | 実行権限 | root | `id` は uid=0。ただし設計上、権限を前提にした取得はしない |
 | その他 | — | `iwconfig` は wireless extensions 無し、`iwgetid` は失敗、`/proc/net/wireless` は見出しのみ、`Device.firmware_rev` は空（`/etc/prettyversion.txt` で代替可） |
 
-プローブ自体の不具合も2件見つかり、v0.1.0 で修正した。`timeout` 経由ではシェル組み込みの `command -v` が実行できずコマンド有無の判定が無効だったこと（`sh -c` 経由へ変更）と、lipc の失敗が終了コード0のため OK と数えられていたこと（本文のエラー文字列で判定）である。
+プローブ自体の不具合も2件見つかり、後続版で修正した（`sh -c` 経由の実行と lipc エラー本文判定は現行コードにも残る）。`timeout` 経由ではシェル組み込みの `command -v` が実行できずコマンド有無の判定が無効だったこと（`sh -c` 経由へ変更）と、lipc の失敗が終了コード0のため OK と数えられていたこと（本文のエラー文字列で判定）である。
 
 残る未確定は、標準走査（TCP接続誘発＋ARP再読）の所要時間と取りこぼし、UDP broadcast／マルチキャストの bind 後挙動、クライアント分離や VLAN のあるネットワークでの見え方である。
 

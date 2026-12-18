@@ -10,9 +10,75 @@ time are not obtainable (no lease file; udhcpc keeps only a pid
 file), so snapshots record them as unknown rather than guessing.
 --]]--
 
-local Probe = require("netprobe_probe")
-
 local Core = {}
+
+Core.VERSION = "0.2.0"
+
+--------------------------------------------------------------------------
+-- Small helpers (formerly in the Phase 0 probe module, removed in
+-- v0.2.0 after its findings were recorded in SPEC.md section 8)
+--------------------------------------------------------------------------
+
+function Core.trim(s)
+    if type(s) ~= "string" then return nil end
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "" then return nil end
+    return s
+end
+
+function Core.valid_ipv4(s)
+    if type(s) ~= "string" then return false end
+    local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then return false end
+    for _, part in ipairs({ a, b, c, d }) do
+        if #part > 1 and part:sub(1, 1) == "0" then
+            return false
+        end
+        if tonumber(part) > 255 then return false end
+    end
+    return true
+end
+
+-- Default gateway from /proc/net/route (little-endian hex).
+function Core.parse_gateway_from_proc_route(text)
+    if type(text) ~= "string" then return nil end
+    for line in text:gmatch("[^\n]+") do
+        local dest, gw = line:match("^%S+%s+(%x+)%s+(%x+)")
+        if dest == "00000000" and gw and gw ~= "00000000"
+            and #gw == 8 then
+            local parts = {}
+            for i = 7, 1, -2 do
+                parts[#parts + 1] = tostring(
+                    tonumber(gw:sub(i, i + 1), 16))
+            end
+            local ip = table.concat(parts, ".")
+            if Core.valid_ipv4(ip) then return ip end
+        end
+    end
+    return nil
+end
+
+function Core.parse_dns_servers(text)
+    local servers = {}
+    if type(text) ~= "string" then return servers end
+    for line in text:gmatch("[^\n]+") do
+        local ip = line:match("^%s*nameserver%s+(%S+)")
+        if ip and Core.valid_ipv4(ip) then
+            servers[#servers + 1] = ip
+        end
+    end
+    return servers
+end
+
+-- Some Kindle tools report failure in the body while exiting 0
+-- (lipc-get-prop for a nonexistent property, seen on device
+-- 2026-12-18).
+function Core.is_error_body(body)
+    if type(body) ~= "string" then return false end
+    return body:find("failed to access property", 1, true) ~= nil
+        or body:find("lipcErr", 1, true) ~= nil
+        or body:find("can't execute", 1, true) ~= nil
+end
 
 --------------------------------------------------------------------------
 -- Parsers
@@ -70,10 +136,10 @@ function Core.parse_iw_link(text)
     if type(text) ~= "string" then return out end
     out.bssid = text:match("Connected to%s+([%x:]+)")
     if out.bssid then out.bssid = out.bssid:lower() end
-    out.ssid = Probe.trim(text:match("\n%s*SSID:%s*([^\n]+)"))
+    out.ssid = Core.trim(text:match("\n%s*SSID:%s*([^\n]+)"))
     out.freq_mhz = tonumber(text:match("freq:%s*(%d+)"))
     out.signal_dbm = tonumber(text:match("signal:%s*(-?%d+)%s*dBm"))
-    out.tx_bitrate = Probe.trim(
+    out.tx_bitrate = Core.trim(
         text:match("tx bitrate:%s*([^\n]+)"))
     return out
 end
@@ -83,7 +149,7 @@ function Core.parse_wpa_status(text)
     if type(text) ~= "string" then return out end
     for line in text:gmatch("[^\n]+") do
         local k, v = line:match("^([%w_]+)=(.*)$")
-        if k then out[k] = Probe.trim(v) end
+        if k then out[k] = Core.trim(v) end
     end
     return out
 end
@@ -109,7 +175,7 @@ local function num_to_ip(n)
 end
 
 function Core.subnet(ip, prefix)
-    if not Probe.valid_ipv4(ip) or not prefix
+    if not Core.valid_ipv4(ip) or not prefix
         or prefix < 0 or prefix > 32 then
         return nil
     end
@@ -124,7 +190,7 @@ function Core.subnet(ip, prefix)
 end
 
 function Core.is_private_ipv4(ip)
-    if not Probe.valid_ipv4(ip) then return false end
+    if not Core.valid_ipv4(ip) then return false end
     local a, b = ip:match("^(%d+)%.(%d+)%.")
     a, b = tonumber(a), tonumber(b)
     if a == 10 or a == 127 then return true end
@@ -159,11 +225,11 @@ function Core.build_snapshot(inputs)
     wlan = wlan or {}
     local iw = Core.parse_iw_link(inputs.iw_link)
     local wpa = Core.parse_wpa_status(inputs.wpa_status)
-    local gateway = Probe.parse_gateway_from_proc_route(inputs.route)
+    local gateway = Core.parse_gateway_from_proc_route(inputs.route)
     local dns, dns_sources = {}, {}
     for _, path in ipairs({ "/tmp/resolv.conf",
         "/etc/resolv.conf", "/var/run/resolv.conf" }) do
-        local servers = Probe.parse_dns_servers(
+        local servers = Core.parse_dns_servers(
             inputs.resolv and inputs.resolv[path])
         if #servers > 0 then
             dns_sources[path] = servers
@@ -193,8 +259,8 @@ function Core.build_snapshot(inputs)
         d.role = role
         if mac and not d.mac then d.mac = mac end
     end
-    mark(gateway, "gateway")
-    mark(wlan.ipv4, "self", wlan.mac)
+    mark(gateway, "ゲートウェイ")
+    mark(wlan.ipv4, "この端末", wlan.mac)
     table.sort(devices, function(x, y)
         return (ip_to_num(x.ip) or 0) < (ip_to_num(y.ip) or 0)
     end)
@@ -219,23 +285,22 @@ function Core.build_snapshot(inputs)
             freq_mhz = iw.freq_mhz
                 or tonumber(wpa.freq or ""),
             signal_dbm = iw.signal_dbm,
-            signal_lipc = Probe.trim(inputs.lipc_signal),
+            signal_lipc = Core.trim(inputs.lipc_signal),
             tx_bitrate = iw.tx_bitrate,
             wpa_state = wpa.wpa_state,
             key_mgmt = wpa.key_mgmt,
-            lipc_state = Probe.trim(inputs.lipc_state),
+            lipc_state = Core.trim(inputs.lipc_state),
             dhcp_server = nil, -- not obtainable on this device
             dhcp_lease = nil,  -- not obtainable on this device
         },
         devices = devices,
         unknown = {
-            "dhcp_server", "dhcp_lease",
-            "other devices' DHCP leases (client cannot read them)",
+            "DHCPサーバー", "DHCPリース期限",
+            "他機器のDHCPリース（クライアントからは読めない）",
         },
-        note = "Devices are those observed (ARP cache), "
-            .. "not a guaranteed complete list. Sleeping devices "
-            .. "and client-isolated or other-VLAN devices may "
-            .. "not appear.",
+        note = "機器一覧は観測できた範囲（ARPキャッシュ）であり、"
+            .. "完全な一覧ではない。スリープ中の機器、クライアント"
+            .. "分離や別VLANの機器は現れない場合がある。",
     }
 end
 
@@ -375,34 +440,34 @@ function Core.export_markdown(snapshot, mask)
             .. tostring(value == nil and "不明" or value) .. " |"
     end
     local lines = {
-        "# Kindle NetProbe snapshot",
+        "# Kindle NetProbe スナップショット",
         "",
-        "Generated: " .. tostring(snapshot.generated_at),
+        "取得日時: " .. tostring(snapshot.generated_at),
         "",
-        "## Overview",
+        "## 概要",
         "",
-        "| Item | Value |",
+        "| 項目 | 値 |",
         "|---|---|",
         row("SSID", shown(o.ssid, mask, "ssid")),
         row("BSSID", shown(o.bssid, mask, "bssid")),
-        row("Interface", o.interface),
+        row("インターフェース", o.interface),
         row("IPv4", o.ipv4 and (o.ipv4 .. "/"
             .. tostring(o.prefix)) or nil),
         row("MAC", shown(o.mac, mask, "mac")),
-        row("Subnet", o.subnet),
-        row("Gateway", o.gateway),
+        row("サブネット", o.subnet),
+        row("ゲートウェイ", o.gateway),
         row("DNS", #o.dns > 0
             and table.concat(o.dns, ", ") or nil),
-        row("DHCP server", o.dhcp_server),
-        row("DHCP lease", o.dhcp_lease),
-        row("Frequency (MHz)", o.freq_mhz),
-        row("Signal (dBm)", o.signal_dbm),
-        row("TX bitrate", o.tx_bitrate),
-        row("WPA state", o.wpa_state),
+        row("DHCPサーバー", o.dhcp_server),
+        row("DHCPリース期限", o.dhcp_lease),
+        row("周波数（MHz）", o.freq_mhz),
+        row("信号強度（dBm）", o.signal_dbm),
+        row("送信ビットレート", o.tx_bitrate),
+        row("WPA状態", o.wpa_state),
         "",
-        "## Devices (observed)",
+        "## 機器一覧（観測できた範囲）",
         "",
-        "| IP | MAC | Role | Methods |",
+        "| IP | MAC | 役割 | 取得方法 |",
         "|---|---|---|---|",
     }
     for _, d in ipairs(snapshot.devices) do
@@ -415,8 +480,8 @@ function Core.export_markdown(snapshot, mask)
     lines[#lines + 1] = ""
     lines[#lines + 1] = snapshot.note
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "Unknown on this device: "
-        .. table.concat(snapshot.unknown, "; ") .. "."
+    lines[#lines + 1] = "この端末では取得できない項目: "
+        .. table.concat(snapshot.unknown, "、") .. "。"
     lines[#lines + 1] = ""
     return table.concat(lines, "\n")
 end
