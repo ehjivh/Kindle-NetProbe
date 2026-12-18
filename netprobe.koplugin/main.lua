@@ -287,28 +287,24 @@ function Frame:onTap(ges)
     return true
 end
 
-function Frame:_header(bb, L, title)
+function Frame:_header(bb, L)
     local y = math.floor(40 * L.scale)
     draw_text(bb, "NetProbe", L.margin, y,
         math.floor(30 * L.scale), true, DARK_GRAY)
-    local dimen = text_dimen(title, math.floor(44 * L.scale), true)
-    draw_text(bb, title, L.w - L.margin - dimen.w,
-        y - math.floor(8 * L.scale),
-        math.floor(44 * L.scale), true, BLACK)
     local line_y = y + math.floor(64 * L.scale)
     bb:paintRect(L.margin, line_y, L.w - 2 * L.margin, 3, BLACK)
     return line_y + math.floor(36 * L.scale)
 end
 
 function Frame:_row(bb, L, y, label, value)
-    local label_size = math.floor(28 * L.scale)
-    local value_size = math.floor(32 * L.scale)
+    local label_size = math.floor(24 * L.scale)
+    local value_size = math.floor(27 * L.scale)
     draw_text(bb, label, L.margin, y, label_size, false, DARK_GRAY)
     local label_w = math.floor(340 * L.scale)
     draw_fit(bb, value or "不明", L.margin + label_w, y
         - math.floor(4 * L.scale),
         L.w - 2 * L.margin - label_w, value_size, false, BLACK)
-    return y + math.floor(72 * L.scale)
+    return y + math.floor(60 * L.scale)
 end
 
 function Frame:_action_button(bb, L, y, label, action, filled)
@@ -323,7 +319,7 @@ function Frame:_action_button(bb, L, y, label, action, filled)
 end
 
 function Frame:_paint_overview(bb, L)
-    local y = self:_header(bb, L, "概要")
+    local y = self:_header(bb, L)
     local snap = self.snapshot
     if not snap then
         draw_centered(bb, self.status or "取得しています…",
@@ -332,10 +328,10 @@ function Frame:_paint_overview(bb, L)
         return
     end
     local o = snap.overview
-    draw_fit(bb, o.ssid or "Wi-Fi未接続", L.margin, y,
-        L.w - 2 * L.margin, math.floor(64 * L.scale), true, BLACK,
-        L.w / 2)
-    y = y + math.floor(120 * L.scale)
+    draw_fit(bb, "SSID: " .. (o.ssid or "Wi-Fi未接続"),
+        L.margin, y, L.w - 2 * L.margin,
+        math.floor(40 * L.scale), true, BLACK)
+    y = y + math.floor(88 * L.scale)
     local state = o.lipc_state == "CONNECTED" and "接続中"
         or (o.wpa_state == "COMPLETED" and "接続中"
             or (o.lipc_state or o.wpa_state or "不明"))
@@ -372,7 +368,7 @@ function Frame:_paint_overview(bb, L)
 end
 
 function Frame:_paint_devices(bb, L)
-    local y = self:_header(bb, L, "機器一覧")
+    local y = self:_header(bb, L)
     local snap = self.snapshot
     if not snap then
         draw_centered(bb, self.status or "取得しています…",
@@ -382,13 +378,13 @@ function Frame:_paint_devices(bb, L)
     end
     draw_text(bb, string.format("観測できた機器 %d 件",
         #snap.devices), L.margin, y,
-        math.floor(32 * L.scale), true, BLACK)
-    y = y + math.floor(76 * L.scale)
-    local row_h = math.floor(104 * L.scale)
+        math.floor(27 * L.scale), true, BLACK)
+    y = y + math.floor(64 * L.scale)
+    local row_h = math.floor(88 * L.scale)
     for _, d in ipairs(snap.devices) do
         if y + row_h > L.content_h - math.floor(220 * L.scale) then
             draw_text(bb, "…（続きはエクスポートで確認）",
-                L.margin, y, math.floor(28 * L.scale),
+                L.margin, y, math.floor(24 * L.scale),
                 false, DARK_GRAY)
             y = y + math.floor(56 * L.scale)
             break
@@ -396,11 +392,11 @@ function Frame:_paint_devices(bb, L)
         local title = d.ip
             .. (d.role and ("　" .. d.role) or "")
         draw_fit(bb, title, L.margin, y,
-            L.w - 2 * L.margin, math.floor(36 * L.scale),
+            L.w - 2 * L.margin, math.floor(30 * L.scale),
             true, BLACK)
         draw_fit(bb, d.mac or "MAC不明",
-            L.margin, y + math.floor(52 * L.scale),
-            L.w - 2 * L.margin, math.floor(28 * L.scale),
+            L.margin, y + math.floor(44 * L.scale),
+            L.w - 2 * L.margin, math.floor(24 * L.scale),
             false, DARK_GRAY)
         y = y + row_h
         bb:paintRect(L.margin, y - math.floor(14 * L.scale),
@@ -408,11 +404,11 @@ function Frame:_paint_devices(bb, L)
     end
     y = y + math.floor(12 * L.scale)
     draw_text(bb, "ARPキャッシュで観測できた範囲のみ。",
-        L.margin, y, math.floor(26 * L.scale), false, DARK_GRAY)
+        L.margin, y, math.floor(22 * L.scale), false, DARK_GRAY)
     draw_text(bb, "スリープ中の機器等は現れない場合がある。",
-        L.margin, y + math.floor(44 * L.scale),
-        math.floor(26 * L.scale), false, DARK_GRAY)
-    y = y + math.floor(108 * L.scale)
+        L.margin, y + math.floor(38 * L.scale),
+        math.floor(22 * L.scale), false, DARK_GRAY)
+    y = y + math.floor(92 * L.scale)
     self:_action_button(bb, L, y, "再読み込み", function()
         self.status = "取得しています…"
         self.snapshot = nil
@@ -423,7 +419,7 @@ function Frame:_paint_devices(bb, L)
 end
 
 function Frame:_paint_export(bb, L)
-    local y = self:_header(bb, L, "エクスポート")
+    local y = self:_header(bb, L)
     draw_fit(bb, "CSV・JSON・Markdownの3形式で保存する。",
         L.margin, y, L.w - 2 * L.margin,
         math.floor(30 * L.scale), false, BLACK)
@@ -454,31 +450,25 @@ function Frame:_paint_export(bb, L)
     end
     y = self:_action_button(bb, L, y, "エクスポート",
         do_export(false), true)
-    y = self:_action_button(bb, L, y,
-        "マスク付きエクスポート", do_export(true), false)
     draw_text(bb, "IP・MAC・SSIDを含み得るため、",
-        L.margin, y, math.floor(26 * L.scale), false, DARK_GRAY)
+        L.margin, y, math.floor(22 * L.scale), false, DARK_GRAY)
     draw_text(bb, "そのまま外部へ共有しないこと。",
-        L.margin, y + math.floor(44 * L.scale),
-        math.floor(26 * L.scale), false, DARK_GRAY)
-    draw_text(bb, "マスク付きはMAC下位とSSIDを隠す。",
-        L.margin, y + math.floor(88 * L.scale),
-        math.floor(26 * L.scale), false, DARK_GRAY)
-    y = y + math.floor(164 * L.scale)
+        L.margin, y + math.floor(38 * L.scale),
+        math.floor(22 * L.scale), false, DARK_GRAY)
+    y = y + math.floor(108 * L.scale)
     if self.status then
         for line in (self.status .. "\n"):gmatch("([^\n]*)\n") do
             draw_fit(bb, line, L.margin, y,
-                L.w - 2 * L.margin, math.floor(28 * L.scale),
+                L.w - 2 * L.margin, math.floor(24 * L.scale),
                 false, BLACK)
-            y = y + math.floor(48 * L.scale)
+            y = y + math.floor(42 * L.scale)
         end
     end
 end
 
 function Frame:_paint_settings(bb, L)
-    local y = self:_header(bb, L, "設定")
+    local y = self:_header(bb, L)
     y = self:_row(bb, L, y, "バージョン", "v" .. VERSION)
-    y = self:_row(bb, L, y, "ライセンス", "MIT")
     y = y + math.floor(16 * L.scale)
     y = self:_action_button(bb, L, y, "アップデート確認",
         function()
@@ -494,8 +484,8 @@ function Frame:_paint_settings(bb, L)
     }
     for _, line in ipairs(notes) do
         draw_text(bb, line, L.margin, y,
-            math.floor(28 * L.scale), false, DARK_GRAY)
-        y = y + math.floor(52 * L.scale)
+            math.floor(22 * L.scale), false, DARK_GRAY)
+        y = y + math.floor(42 * L.scale)
     end
 end
 

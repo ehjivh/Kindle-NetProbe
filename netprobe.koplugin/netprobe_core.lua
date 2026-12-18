@@ -12,7 +12,7 @@ file), so snapshots record them as unknown rather than guessing.
 
 local Core = {}
 
-Core.VERSION = "0.2.0"
+Core.VERSION = "0.2.1"
 
 --------------------------------------------------------------------------
 -- Small helpers (formerly in the Phase 0 probe module, removed in
@@ -260,7 +260,7 @@ function Core.build_snapshot(inputs)
         if mac and not d.mac then d.mac = mac end
     end
     mark(gateway, "ゲートウェイ")
-    mark(wlan.ipv4, "この端末", wlan.mac)
+    mark(wlan.ipv4, "Kindle（この端末）", wlan.mac)
     table.sort(devices, function(x, y)
         return (ip_to_num(x.ip) or 0) < (ip_to_num(y.ip) or 0)
     end)

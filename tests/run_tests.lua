@@ -175,7 +175,7 @@ eq("snapshot dns", snapshot.overview.dns[1], "192.168.1.1")
 eq("snapshot subnet", snapshot.overview.subnet, "192.168.1.0/24")
 eq("snapshot devices", #snapshot.devices, 2)
 eq("gateway role", snapshot.devices[1].role, "ゲートウェイ")
-eq("self role", snapshot.devices[2].role, "この端末")
+eq("self role", snapshot.devices[2].role, "Kindle（この端末）")
 eq("dhcp unknown", snapshot.overview.dhcp_server, nil)
 
 local csv = Core.export_csv(snapshot, false)
