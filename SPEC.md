@@ -79,7 +79,7 @@ ICMP ping は LuaSocket から直接送れず、busybox `ping` の逐次実行�
   - CSV: 機器1行。UTF-8 BOM 付き（Excel 対策）。列は ip, mac, vendor, hostname, hostname_source, label, services, first_seen, last_seen, methods, note。
   - JSON: `schema_version` を持ち、概要・診断・機器・差分・出典情報をすべて含む正本形式。
   - Markdown: 人が読む報告書。概要表、機器表、差分、取得できなかった項目の一覧を含む。
-- 保存先は USB で見える `documents/netprobe/` とし、ファイル名は `netprobe_YYYYMMDD-HHMMSS_<ネットワーク識別子>.<拡張子>`。SSID をそのままファイル名に入れるかは D-05 で決める。
+- 保存先は `koreader/settings/netprobe/` とし（2026-12-18に documents 配下から変更）、ファイル名は `netprobe_YYYYMMDD-HHMMSS_<ネットワーク識別子>.<拡張子>`。SSID をそのままファイル名に入れるかは D-05 で決める。
 - マスク付きエクスポートは用意しない（2026-12-18に不要と決定し削除）。エクスポートにはIP・MAC・SSIDが含まれ得るため、共有前にその旨を表示する。
 - Phase 2 以降の候補: 一時 HTTP サーバー（ランダムトークン付き URL、自動停止）でのダウンロード、NAS への WebDAV 送信、QR コードでの概要共有。いずれも認証と停止条件を仕様化してから入れる。
 
@@ -115,7 +115,7 @@ ICMP ping は LuaSocket から直接送れず、busybox `ping` の逐次実行�
 - D-01 名称: `netprobe.koplugin`（表示名「NetProbe（LAN棚卸し）」）を提案する。
 - D-02 位置づけ: astroframe への追加ではなく独立プラグイン。常時表示と棚卸しは用途と更新頻度が異なるためである。
 - D-03 既定プロファイル: クイック（受動のみ）を既定とし、標準走査は明示操作。ポート確認は既定OFF。
-- D-04 エクスポート: CSV + JSON + Markdown を同時出力し、`documents/netprobe/` へ保存する。
+- D-04 エクスポート: CSV + JSON + Markdown を同時出力し、`koreader/settings/netprobe/` へ保存する（2026-12-18変更）。
 - D-05 ファイル名: ファイル名には SSID を入れず日時とサブネットのみとし、SSID は本文に記録する。マスク付き出力は当初用意したが、2026-12-18に不要と決定して削除した。
 - D-06 履歴とラベル: 履歴50件、ラベル・メモ編集あり。これが台帳としての核になる。
 - D-07 公開: public リポジトリ `ehjivh/Kindle-NetProbe` を使う（2026-12-18に既定値から変更）。実ネットワークのデータ（プローブ結果、エクスポート、SSID・MAC・IPの実測値）はコミットしない。ライセンスは MIT（Copyright (c) 2026 Tatsuki Yonezawa、2026-12-18決定）である。

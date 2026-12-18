@@ -5,7 +5,7 @@ Full-screen Japanese UI for LAN inventory from the Kindle itself:
 overview of the current network, devices observed in the ARP
 cache (plus an explicit standard scan that induces ARP replies
 with short TCP connect attempts), and CSV / JSON / Markdown
-export to documents/netprobe/.
+export to koreader/settings/netprobe/.
 No settings are changed and no Wi-Fi credentials are read. The
 Phase 0 capability probe was removed in v0.2.0 after its findings
 were recorded in SPEC.md section 8.
@@ -84,10 +84,10 @@ local function read_file(path)
     return text
 end
 
--- documents/netprobe/ next to the koreader folder, visible over USB.
+-- koreader/settings/netprobe/: outside the plugin folder so
+-- self-update keeps it, and not under documents/ (2026-12-18).
 local function output_dir()
-    local root = DataStorage:getFullDataDir():gsub("/koreader$", "")
-    return root .. "/documents/netprobe"
+    return DataStorage:getFullDataDir() .. "/settings/netprobe"
 end
 
 local function ensure_dir(dir)
@@ -679,7 +679,7 @@ function Frame:_paint_export(bb, L)
         L.margin, y, L.w - 2 * L.margin,
         math.floor(30 * L.scale), false, BLACK)
     y = y + math.floor(64 * L.scale)
-    draw_fit(bb, "保存先: documents/netprobe/",
+    draw_fit(bb, "保存先: koreader/settings/netprobe/",
         L.margin, y, L.w - 2 * L.margin,
         math.floor(28 * L.scale), false, DARK_GRAY)
     y = y + math.floor(96 * L.scale)
