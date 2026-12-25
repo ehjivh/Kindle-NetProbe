@@ -12,7 +12,7 @@ file), so snapshots record them as unknown rather than guessing.
 
 local Core = {}
 
-Core.VERSION = "0.3.2"
+Core.VERSION = "0.4.0"
 
 --------------------------------------------------------------------------
 -- Small helpers (formerly in the Phase 0 probe module, removed in
@@ -407,18 +407,23 @@ end
 
 function Core.export_csv(snapshot)
     local lines = {
-        "ip,mac,role,interface,arp_flags,complete,methods",
+        "ip,mac,vendor,hostname,hostname_source,label,role,"
+            .. "services,first_seen,last_seen,methods,note",
     }
     for _, d in ipairs(snapshot.devices) do
         lines[#lines + 1] = table.concat({
             csv_escape(d.ip),
             csv_escape(d.mac),
+            csv_escape(d.vendor or d.mac_note),
+            csv_escape(d.hostname),
+            csv_escape(d.hostname_source),
+            csv_escape(d.label),
             csv_escape(d.role),
-            csv_escape(d.interface),
-            csv_escape(d.arp_flags),
-            csv_escape(d.complete == nil and ""
-                or tostring(d.complete)),
+            csv_escape(table.concat(d.services or {}, "+")),
+            csv_escape(d.first_seen),
+            csv_escape(d.last_seen),
             csv_escape(table.concat(d.methods or {}, "+")),
+            csv_escape(d.note),
         }, ",")
     end
     -- UTF-8 BOM for spreadsheet tools.
@@ -511,15 +516,29 @@ function Core.export_markdown(snapshot)
         "",
         "## 機器一覧（観測できた範囲）",
         "",
-        "| IP | MAC | 役割 | 取得方法 |",
-        "|---|---|---|---|",
+        "| IP | 名前（出典） | MAC | ベンダー推定 | 状態 | 取得方法 |",
+        "|---|---|---|---|---|---|",
     }
     for _, d in ipairs(snapshot.devices) do
-        lines[#lines + 1] = "| " .. d.ip .. " | "
-            .. tostring(d.mac or "不明")
-            .. " | " .. tostring(d.role or "")
+        local name, source = Core.display_name(d)
+        if source then
+            name = name .. "（"
+                .. (Core.NAME_SOURCES[source] or source) .. "）"
+        end
+        lines[#lines + 1] = "| " .. d.ip .. " | " .. name
+            .. " | " .. tostring(d.mac or "不明")
+            .. " | " .. tostring(d.vendor or d.mac_note or "")
+            .. " | " .. tostring(d.state or d.role or "")
             .. " | " .. table.concat(d.methods or {}, "+")
             .. " |"
+    end
+    if snapshot.diff_summary then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "## 前回との差分"
+        lines[#lines + 1] = ""
+        for _, line in ipairs(snapshot.diff_summary) do
+            lines[#lines + 1] = "- " .. line
+        end
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = snapshot.note
@@ -528,6 +547,812 @@ function Core.export_markdown(snapshot)
         .. table.concat(snapshot.unknown, "、") .. "。"
     lines[#lines + 1] = ""
     return table.concat(lines, "\n")
+end
+
+--------------------------------------------------------------------------
+-- Phase 3: naming (PTR / mDNS / SSDP / NetBIOS), labels, history,
+-- diff. All parsers are defensive: a broken packet yields nil or
+-- an empty result, never an error. Names keep their source; a
+-- device with no name stays explicitly unknown.
+--------------------------------------------------------------------------
+
+Core.NAME_SOURCES = {
+    ptr = "逆引き（DNS PTR）",
+    mdns = "mDNS",
+    ssdp = "SSDP",
+    netbios = "NetBIOS",
+    label = "ラベル",
+}
+
+local function u16(n)
+    return string.char(math.floor(n / 256) % 256, n % 256)
+end
+
+local function read_u16(s, pos)
+    if pos + 1 > #s then return nil end
+    return s:byte(pos) * 256 + s:byte(pos + 1)
+end
+
+local function encode_dns_name(name)
+    local parts = {}
+    for part in tostring(name):gmatch("[^%.]+") do
+        local label = part
+        if #label > 63 then label = label:sub(1, 63) end
+        parts[#parts + 1] = string.char(#label) .. label
+    end
+    parts[#parts + 1] = "\0"
+    return table.concat(parts)
+end
+
+-- Read a possibly-compressed DNS name at pos (1-based).
+-- Returns name, next_pos (after the name in the original stream)
+-- or nil on malformed input. Compression loops are bounded.
+local function read_dns_name(s, pos)
+    local labels, jumped, next_pos = {}, false, nil
+    local guard = 0
+    while true do
+        guard = guard + 1
+        if guard > 64 or pos > #s then return nil end
+        local len = s:byte(pos)
+        if len == 0 then
+            if not jumped then next_pos = pos + 1 end
+            break
+        elseif len >= 0xC0 then
+            local b2 = s:byte(pos + 1)
+            if not b2 then return nil end
+            if not jumped then next_pos = pos + 2 end
+            jumped = true
+            pos = (len - 0xC0) * 256 + b2 + 1
+        elseif len <= 63 then
+            if pos + len > #s then return nil end
+            labels[#labels + 1] = s:sub(pos + 1, pos + len)
+            pos = pos + len + 1
+        else
+            return nil
+        end
+    end
+    return table.concat(labels, "."), next_pos
+end
+
+-- Build a DNS query. qtype: 12=PTR, 1=A, 33=SRV, 16=TXT.
+-- opts: { recursion = bool, unicast_response = bool (mDNS QU bit) }
+function Core.build_dns_query(id, qname, qtype, opts)
+    opts = opts or {}
+    local flags = opts.recursion and 0x0100 or 0x0000
+    local qclass = opts.unicast_response and 0x8001 or 0x0001
+    return u16(id % 65536) .. u16(flags) .. u16(1)
+        .. u16(0) .. u16(0) .. u16(0)
+        .. encode_dns_name(qname) .. u16(qtype) .. u16(qclass)
+end
+
+function Core.ptr_qname(ip)
+    if not Core.valid_ipv4(ip) then return nil end
+    local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    return string.format("%s.%s.%s.%s.in-addr.arpa", d, c, b, a)
+end
+
+-- Parse a DNS/mDNS message. Returns
+-- { id, rcode, questions = {{name,type}}, records =
+--   {{name,type,class,ttl, ptr|a|srv_target|srv_port|txt}} }
+-- or nil when the packet is too broken to trust.
+function Core.parse_dns_message(data)
+    if type(data) ~= "string" or #data < 12 then return nil end
+    local id = read_u16(data, 1)
+    local flags = read_u16(data, 3)
+    local qd = read_u16(data, 5)
+    local counts = { read_u16(data, 7), read_u16(data, 9),
+        read_u16(data, 11) }
+    if not id or qd > 64 then return nil end
+    for _, n in ipairs(counts) do
+        if n > 256 then return nil end
+    end
+    local pos = 13
+    local questions = {}
+    for _ = 1, qd do
+        local name, nxt = read_dns_name(data, pos)
+        if not name or not nxt then return nil end
+        local qtype = read_u16(data, nxt)
+        if not qtype then return nil end
+        questions[#questions + 1] = { name = name, type = qtype }
+        pos = nxt + 4
+        if pos > #data + 1 then return nil end
+    end
+    local records = {}
+    for section = 1, 3 do
+        for _ = 1, counts[section] do
+            local name, nxt = read_dns_name(data, pos)
+            if not name or not nxt then return nil end
+            local rtype = read_u16(data, nxt)
+            local rclass = read_u16(data, nxt + 2)
+            local rdlen = read_u16(data, nxt + 8)
+            if not rtype or not rdlen then return nil end
+            local rdata = nxt + 10
+            if rdata + rdlen - 1 > #data then return nil end
+            local rec = { name = name, type = rtype,
+                class = rclass and (rclass % 32768) or nil }
+            if rtype == 12 or rtype == 5 or rtype == 2 then
+                rec.ptr = read_dns_name(data, rdata)
+            elseif rtype == 1 and rdlen == 4 then
+                rec.a = string.format("%d.%d.%d.%d",
+                    data:byte(rdata), data:byte(rdata + 1),
+                    data:byte(rdata + 2), data:byte(rdata + 3))
+            elseif rtype == 33 and rdlen >= 7 then
+                rec.srv_port = read_u16(data, rdata + 4)
+                rec.srv_target = read_dns_name(data, rdata + 6)
+            elseif rtype == 16 then
+                local texts, p = {}, rdata
+                local limit = rdata + rdlen
+                while p < limit do
+                    local len = data:byte(p)
+                    if not len or p + len >= limit + 1 then
+                        break
+                    end
+                    texts[#texts + 1] =
+                        data:sub(p + 1, p + len)
+                    p = p + len + 1
+                end
+                rec.txt = texts
+            end
+            records[#records + 1] = rec
+            pos = rdata + rdlen
+        end
+    end
+    return { id = id, rcode = flags % 16,
+        questions = questions, records = records }
+end
+
+-- Hostname from a PTR response, or nil.
+function Core.ptr_hostname(data)
+    local msg = Core.parse_dns_message(data)
+    if not msg or msg.rcode ~= 0 then return nil end
+    for _, rec in ipairs(msg.records) do
+        if rec.type == 12 and rec.ptr and rec.ptr ~= "" then
+            return rec.ptr
+        end
+    end
+    return nil
+end
+
+-- Observations from an mDNS response:
+-- {{ ip, hostname, source="mdns", services={...} }, ...}
+-- A records give ip<->name; SRV gives service instance -> host.
+function Core.mdns_observations(data)
+    local msg = Core.parse_dns_message(data)
+    if not msg then return {} end
+    local by_ip, order = {}, {}
+    local function entry(ip)
+        if not by_ip[ip] then
+            by_ip[ip] = { ip = ip, source = "mdns",
+                services = {} }
+            order[#order + 1] = by_ip[ip]
+        end
+        return by_ip[ip]
+    end
+    local host_services = {}
+    for _, rec in ipairs(msg.records) do
+        if rec.type == 33 and rec.srv_target then
+            local svc = rec.name:match("^[^%.]+%.(.+)$")
+                or rec.name
+            host_services[rec.srv_target] =
+                host_services[rec.srv_target] or {}
+            table.insert(host_services[rec.srv_target], svc)
+        end
+    end
+    for _, rec in ipairs(msg.records) do
+        if rec.type == 1 and rec.a then
+            local e = entry(rec.a)
+            e.hostname = rec.name:gsub("%.local$", "")
+            for _, svc in ipairs(
+                    host_services[rec.name] or {}) do
+                e.services[#e.services + 1] = svc
+            end
+        end
+    end
+    -- SRV targets without an A record still name a service host,
+    -- but with no IP they cannot join a device; keep them out.
+    return order
+end
+
+--------------------------------------------------------------------------
+-- SSDP
+--------------------------------------------------------------------------
+
+function Core.build_ssdp_search()
+    return table.concat({
+        "M-SEARCH * HTTP/1.1",
+        "HOST: 239.255.255.250:1900",
+        "MAN: \"ssdp:discover\"",
+        "MX: 2",
+        "ST: ssdp:all",
+        "", "",
+    }, "\r\n")
+end
+
+local function xml_unescape(s)
+    if not s then return nil end
+    s = s:gsub("&lt;", "<"):gsub("&gt;", ">")
+        :gsub("&quot;", '"'):gsub("&apos;", "'")
+        :gsub("&amp;", "&")
+    return Core.trim(s)
+end
+
+-- Parse an SSDP response (headers only). friendlyName is not in
+-- the headers; it needs the LOCATION description document, so
+-- hostname stays nil here and the caller may fill it from
+-- parse_ssdp_description. Source is recorded either way.
+function Core.parse_ssdp_response(text, from_ip)
+    if type(text) ~= "string" then return nil end
+    if not text:match("^HTTP/1%.[01] 200")
+        and not text:match("^NOTIFY") then
+        return nil
+    end
+    local headers = {}
+    for line in text:gmatch("[^\r\n]+") do
+        local k, v = line:match("^([%w%-]+)%s*:%s*(.*)$")
+        if k then headers[k:lower()] = Core.trim(v) end
+    end
+    if not headers.st and not headers.nt
+        and not headers.usn then
+        return nil
+    end
+    local services = {}
+    local st = headers.st or headers.nt
+    if st then services[#services + 1] = st end
+    return {
+        ip = from_ip, source = "ssdp", hostname = nil,
+        location = headers.location,
+        server = headers.server,
+        usn = headers.usn,
+        services = services,
+    }
+end
+
+function Core.parse_ssdp_description(xml)
+    if type(xml) ~= "string" then return nil end
+    local friendly = xml_unescape(
+        xml:match("<friendlyName>([^<]*)</friendlyName>"))
+    if not friendly then return nil end
+    return {
+        hostname = friendly,
+        manufacturer = xml_unescape(
+            xml:match("<manufacturer>([^<]*)</manufacturer>")),
+        model = xml_unescape(
+            xml:match("<modelName>([^<]*)</modelName>")),
+    }
+end
+
+--------------------------------------------------------------------------
+-- NetBIOS node status (NBSTAT, UDP 137)
+--------------------------------------------------------------------------
+
+local function netbios_encode_name(raw16)
+    local out = { string.char(32) }
+    for i = 1, 16 do
+        local b = raw16:byte(i) or 0
+        out[#out + 1] = string.char(65 + math.floor(b / 16))
+        out[#out + 1] = string.char(65 + (b % 16))
+    end
+    out[#out + 1] = "\0"
+    return table.concat(out)
+end
+
+function Core.build_netbios_query(id)
+    local wildcard = "*" .. string.rep("\0", 15)
+    return u16(id % 65536) .. u16(0) .. u16(1)
+        .. u16(0) .. u16(0) .. u16(0)
+        .. netbios_encode_name(wildcard)
+        .. u16(0x0021) .. u16(0x0001)
+end
+
+-- Returns the workstation/server name from an NBSTAT response,
+-- or nil. Group names and the MAC-statistics tail are ignored.
+function Core.parse_netbios_response(data)
+    if type(data) ~= "string" or #data < 12 then return nil end
+    local an = read_u16(data, 7)
+    if not an or an < 1 then return nil end
+    -- Skip question(s).
+    local qd = read_u16(data, 5) or 0
+    local pos = 13
+    for _ = 1, qd do
+        local _, nxt = read_dns_name(data, pos)
+        if not nxt then return nil end
+        pos = nxt + 4
+    end
+    local _, nxt = read_dns_name(data, pos)
+    if not nxt then return nil end
+    local rdlen = read_u16(data, nxt + 8)
+    if not rdlen then return nil end
+    local rdata = nxt + 10
+    if rdata + rdlen - 1 > #data or rdlen < 1 then
+        return nil
+    end
+    local count = data:byte(rdata)
+    local p = rdata + 1
+    local fallback = nil
+    for _ = 1, count do
+        if p + 17 > rdata + rdlen then break end
+        local name = Core.trim(data:sub(p, p + 14))
+        local suffix = data:byte(p + 15)
+        local flags = read_u16(data, p + 16) or 0
+        local is_group = flags >= 0x8000
+        if name and not is_group then
+            if suffix == 0x00 then return name end
+            if suffix == 0x20 and not fallback then
+                fallback = name
+            end
+        end
+        p = p + 18
+    end
+    return fallback
+end
+
+--------------------------------------------------------------------------
+-- Vendor estimate (small built-in OUI table; unknown stays OUI)
+--------------------------------------------------------------------------
+
+local OUI_VENDORS = {
+    ["b8:27:eb"] = "Raspberry Pi",
+    ["dc:a6:32"] = "Raspberry Pi",
+    ["e4:5f:01"] = "Raspberry Pi",
+    ["00:50:56"] = "VMware",
+    ["00:0c:29"] = "VMware",
+    ["08:00:27"] = "VirtualBox",
+    ["00:15:5d"] = "Microsoft (Hyper-V)",
+    ["00:1c:42"] = "Parallels",
+    ["52:54:00"] = "QEMU/KVM",
+    ["00:11:32"] = "Synology",
+    ["00:90:a9"] = "Western Digital",
+    ["00:14:22"] = "Dell",
+    ["3c:d9:2b"] = "HP",
+    ["00:1b:21"] = "Intel",
+    ["8c:16:45"] = "Intel",
+    ["a4:c3:f0"] = "Intel",
+    ["f0:9f:c2"] = "Ubiquiti",
+    ["24:5a:4c"] = "Ubiquiti",
+    ["00:0d:b9"] = "PC Engines",
+    ["00:e0:4c"] = "Realtek",
+    ["00:1e:06"] = "WIBRAIN",
+    ["d8:3a:dd"] = "Raspberry Pi",
+    ["2c:cf:67"] = "Raspberry Pi",
+}
+
+function Core.is_randomized_mac(mac)
+    if type(mac) ~= "string" then return false end
+    local first = tonumber(mac:sub(1, 2), 16)
+    if not first then return false end
+    -- Locally administered bit (0x02), not multicast (0x01).
+    return first % 4 >= 2
+end
+
+-- Returns vendor name or nil, plus a note for randomized MACs.
+function Core.vendor_for_mac(mac)
+    if type(mac) ~= "string" then return nil end
+    mac = mac:lower()
+    if Core.is_randomized_mac(mac) then
+        return nil, "ランダム化MAC（ベンダー推定なし）"
+    end
+    return OUI_VENDORS[mac:sub(1, 8)]
+end
+
+--------------------------------------------------------------------------
+-- Applying names / labels to a snapshot
+--------------------------------------------------------------------------
+
+local NAME_PRIORITY = { "mdns", "ptr", "netbios", "ssdp" }
+
+local function add_unique(list, value)
+    for _, v in ipairs(list) do
+        if v == value then return end
+    end
+    list[#list + 1] = value
+end
+
+-- observations: {{ip, hostname, source, services, server,
+-- location}, ...}. Devices not in the snapshot are added only
+-- when they carry an IP inside the snapshot subnet is NOT
+-- checked here; the caller passes observed devices only.
+-- Returns count of devices that gained a hostname.
+function Core.apply_names(snapshot, observations)
+    local by_ip = {}
+    for _, d in ipairs(snapshot.devices) do by_ip[d.ip] = d end
+    local named = 0
+    for _, obs in ipairs(observations or {}) do
+        local d = obs.ip and by_ip[obs.ip]
+        if d and obs.source then
+            d.names = d.names or {}
+            if obs.hostname and obs.hostname ~= "" then
+                if not d.names[obs.source] then
+                    d.names[obs.source] = obs.hostname
+                end
+            end
+            d.services = d.services or {}
+            for _, svc in ipairs(obs.services or {}) do
+                add_unique(d.services, svc)
+            end
+            if obs.server and not d.ssdp_server then
+                d.ssdp_server = obs.server
+            end
+            d.methods = d.methods or {}
+            add_unique(d.methods, obs.source)
+        end
+    end
+    for _, d in ipairs(snapshot.devices) do
+        local before = d.hostname
+        for _, source in ipairs(NAME_PRIORITY) do
+            if d.names and d.names[source] then
+                d.hostname = d.names[source]
+                d.hostname_source = source
+                break
+            end
+        end
+        if d.hostname and not before then named = named + 1 end
+        local vendor, note = Core.vendor_for_mac(d.mac)
+        d.vendor = vendor
+        d.mac_note = note
+    end
+    return named
+end
+
+function Core.display_name(device)
+    if device.label and device.label ~= "" then
+        return device.label, "label"
+    end
+    if device.hostname and device.hostname ~= "" then
+        return device.hostname, device.hostname_source
+    end
+    if device.role then return device.role, nil end
+    return "名前不明", nil
+end
+
+-- Labels keyed by MAC (lowercase): { [mac] = {label, note} }.
+function Core.apply_labels(snapshot, labels)
+    labels = labels or {}
+    for _, d in ipairs(snapshot.devices) do
+        local entry = d.mac and labels[d.mac:lower()]
+        if entry then
+            d.label = entry.label
+            d.note = entry.note
+        end
+    end
+end
+
+local function field_escape(s)
+    return (tostring(s or ""):gsub("[%%\t\n\r]", function(c)
+        return string.format("%%%02X", c:byte())
+    end))
+end
+
+local function field_unescape(s)
+    return (s:gsub("%%(%x%x)", function(h)
+        return string.char(tonumber(h, 16))
+    end))
+end
+
+function Core.encode_labels(labels)
+    local macs = {}
+    for mac in pairs(labels or {}) do macs[#macs + 1] = mac end
+    table.sort(macs)
+    local lines = { "# netprobe labels v1 (mac, label, note)" }
+    for _, mac in ipairs(macs) do
+        local e = labels[mac]
+        lines[#lines + 1] = table.concat({
+            mac, field_escape(e.label), field_escape(e.note),
+        }, "\t")
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+function Core.decode_labels(text)
+    local labels = {}
+    if type(text) ~= "string" then return labels end
+    for line in text:gmatch("[^\n]+") do
+        if line:sub(1, 1) ~= "#" then
+            local mac, label, note =
+                line:match("^([%x:]+)\t([^\t]*)\t?(.*)$")
+            if mac then
+                labels[mac:lower()] = {
+                    label = Core.trim(field_unescape(label)),
+                    note = Core.trim(
+                        field_unescape(note or "")),
+                }
+            end
+        end
+    end
+    return labels
+end
+
+--------------------------------------------------------------------------
+-- History and diff
+--------------------------------------------------------------------------
+
+function Core.network_key(snapshot)
+    local o = snapshot.overview or {}
+    local gw_mac = nil
+    for _, d in ipairs(snapshot.devices or {}) do
+        if d.ip == o.gateway and d.mac then gw_mac = d.mac end
+    end
+    return table.concat({
+        o.ssid or "?", o.subnet or "?", gw_mac or o.bssid or "?",
+    }, "|")
+end
+
+-- Identity: MAC first; randomized MACs fall back to ip+hostname
+-- and are marked ambiguous by the caller-visible flag.
+local function device_key(d)
+    if d.mac and not Core.is_randomized_mac(d.mac) then
+        return "mac:" .. d.mac:lower(), false
+    end
+    return "ip:" .. tostring(d.ip) .. "|"
+        .. tostring(d.hostname or ""), true
+end
+
+-- Diff current vs previous snapshot of the same network.
+-- Returns { new = {...}, missing = {...}, ip_changed = {...},
+-- hostname_changed = {...} } with device references / summaries.
+-- "missing" means not observed this time, not proven gone.
+function Core.diff_snapshots(prev, curr)
+    local diff = { new = {}, missing = {},
+        ip_changed = {}, hostname_changed = {} }
+    if not prev then
+        for _, d in ipairs(curr.devices) do
+            diff.new[#diff.new + 1] = d
+            d.state = "新規"
+        end
+        return diff
+    end
+    local prev_by_key, curr_keys = {}, {}
+    for _, d in ipairs(prev.devices) do
+        local key = device_key(d)
+        prev_by_key[key] = d
+    end
+    for _, d in ipairs(curr.devices) do
+        local key, ambiguous = device_key(d)
+        curr_keys[key] = true
+        local old = prev_by_key[key]
+        if not old then
+            d.state = "新規"
+            d.match_ambiguous = ambiguous or nil
+            diff.new[#diff.new + 1] = d
+        else
+            d.state = "既知"
+            d.first_seen = old.first_seen or prev.generated_at
+            if old.ip ~= d.ip then
+                diff.ip_changed[#diff.ip_changed + 1] = {
+                    mac = d.mac, from = old.ip, to = d.ip,
+                    name = d.hostname or old.hostname,
+                }
+            end
+            if (old.hostname or nil) ~= (d.hostname or nil)
+                and old.hostname and d.hostname then
+                diff.hostname_changed[
+                    #diff.hostname_changed + 1] = {
+                    mac = d.mac, ip = d.ip,
+                    from = old.hostname, to = d.hostname,
+                }
+            end
+        end
+        d.last_seen = curr.generated_at
+    end
+    for _, d in ipairs(prev.devices) do
+        local key = device_key(d)
+        if not curr_keys[key] then
+            diff.missing[#diff.missing + 1] = d
+        end
+    end
+    return diff
+end
+
+-- Append a snapshot to the history list (oldest first), prune to
+-- limit, and return the previous snapshot of the same network
+-- (before this one) or nil.
+function Core.add_history(history, snapshot, limit)
+    history = history or {}
+    limit = limit or 50
+    local key = Core.network_key(snapshot)
+    snapshot.network_key = key
+    local prev = nil
+    for i = #history, 1, -1 do
+        if history[i].network_key == key then
+            prev = history[i]
+            break
+        end
+    end
+    history[#history + 1] = snapshot
+    while #history > limit do
+        table.remove(history, 1)
+    end
+    return prev
+end
+
+function Core.previous_snapshot(history, snapshot)
+    local key = Core.network_key(snapshot)
+    for i = #(history or {}), 1, -1 do
+        local h = history[i]
+        if h.network_key == key
+            and h.generated_at ~= snapshot.generated_at then
+            return h
+        end
+    end
+    return nil
+end
+
+--------------------------------------------------------------------------
+-- Minimal JSON decoder (for our own history file)
+--------------------------------------------------------------------------
+
+function Core.json_decode(text)
+    if type(text) ~= "string" then return nil end
+    local pos, len = 1, #text
+    local parse_value
+    local function skip_ws()
+        while pos <= len
+            and text:sub(pos, pos):match("%s") do
+            pos = pos + 1
+        end
+    end
+    local function parse_string()
+        -- assumes text:sub(pos,pos) == '"'
+        pos = pos + 1
+        local parts = {}
+        while pos <= len do
+            local c = text:sub(pos, pos)
+            if c == '"' then
+                pos = pos + 1
+                return table.concat(parts)
+            elseif c == "\\" then
+                local esc = text:sub(pos + 1, pos + 1)
+                if esc == "u" then
+                    local hex = text:sub(pos + 2, pos + 5)
+                    local code = tonumber(hex, 16)
+                    if not code then return nil end
+                    if code < 0x80 then
+                        parts[#parts + 1] = string.char(code)
+                    elseif code < 0x800 then
+                        parts[#parts + 1] = string.char(
+                            0xC0 + math.floor(code / 64),
+                            0x80 + code % 64)
+                    else
+                        parts[#parts + 1] = string.char(
+                            0xE0 + math.floor(code / 4096),
+                            0x80 + math.floor(code / 64) % 64,
+                            0x80 + code % 64)
+                    end
+                    pos = pos + 6
+                else
+                    local map = { n = "\n", t = "\t",
+                        r = "\r", b = "\b", f = "\f",
+                        ["/"] = "/", ["\\"] = "\\",
+                        ['"'] = '"' }
+                    if not map[esc] then return nil end
+                    parts[#parts + 1] = map[esc]
+                    pos = pos + 2
+                end
+            else
+                parts[#parts + 1] = c
+                pos = pos + 1
+            end
+        end
+        return nil
+    end
+    parse_value = function()
+        skip_ws()
+        local c = text:sub(pos, pos)
+        if c == "{" then
+            pos = pos + 1
+            local obj = {}
+            skip_ws()
+            if text:sub(pos, pos) == "}" then
+                pos = pos + 1
+                return obj
+            end
+            while true do
+                skip_ws()
+                if text:sub(pos, pos) ~= '"' then
+                    return nil
+                end
+                local key = parse_string()
+                if key == nil then return nil end
+                skip_ws()
+                if text:sub(pos, pos) ~= ":" then
+                    return nil
+                end
+                pos = pos + 1
+                local value = parse_value()
+                if value == nil
+                    and text:sub(pos - 4, pos - 1) ~= "null"
+                then
+                    -- null values are simply absent in our data
+                end
+                obj[key] = value
+                skip_ws()
+                local sep = text:sub(pos, pos)
+                if sep == "}" then
+                    pos = pos + 1
+                    return obj
+                elseif sep ~= "," then
+                    return nil
+                end
+                pos = pos + 1
+            end
+        elseif c == "[" then
+            pos = pos + 1
+            local arr = {}
+            skip_ws()
+            if text:sub(pos, pos) == "]" then
+                pos = pos + 1
+                return arr
+            end
+            while true do
+                local value = parse_value()
+                arr[#arr + 1] = value
+                skip_ws()
+                local sep = text:sub(pos, pos)
+                if sep == "]" then
+                    pos = pos + 1
+                    return arr
+                elseif sep ~= "," then
+                    return nil
+                end
+                pos = pos + 1
+            end
+        elseif c == '"' then
+            return parse_string()
+        elseif text:sub(pos, pos + 3) == "true" then
+            pos = pos + 4
+            return true
+        elseif text:sub(pos, pos + 4) == "false" then
+            pos = pos + 5
+            return false
+        elseif text:sub(pos, pos + 3) == "null" then
+            pos = pos + 4
+            return nil
+        else
+            local num = text:match("^%-?%d+%.?%d*[eE]?[%+%-]?%d*",
+                pos)
+            if not num or num == "" or num == "-" then
+                return nil
+            end
+            pos = pos + #num
+            return tonumber(num)
+        end
+    end
+    local ok, result = pcall(parse_value)
+    if not ok then return nil end
+    return result
+end
+
+-- Human-readable diff lines for UI / Markdown export.
+function Core.diff_summary(diff)
+    local lines = {}
+    if not diff then return lines end
+    for _, d in ipairs(diff.new) do
+        local name = Core.display_name(d)
+        lines[#lines + 1] = string.format(
+            "新規: %s %s (%s)", d.ip, name,
+            tostring(d.mac or "MAC不明"))
+    end
+    for _, d in ipairs(diff.missing) do
+        local name = Core.display_name(d)
+        lines[#lines + 1] = string.format(
+            "今回未観測: %s %s (%s)"
+            .. " ※消えたとは限らない（スリープ・分離等）",
+            d.ip, name, tostring(d.mac or "MAC不明"))
+    end
+    for _, c in ipairs(diff.ip_changed) do
+        lines[#lines + 1] = string.format(
+            "IP変更: %s %s -> %s (%s)",
+            tostring(c.name or "名前不明"), c.from, c.to,
+            tostring(c.mac or "MAC不明"))
+    end
+    for _, c in ipairs(diff.hostname_changed) do
+        lines[#lines + 1] = string.format(
+            "ホスト名変更: %s %s -> %s",
+            c.ip, c.from, c.to)
+    end
+    if #lines == 0 then
+        lines[1] = "前回から変化なし"
+    end
+    return lines
 end
 
 return Core

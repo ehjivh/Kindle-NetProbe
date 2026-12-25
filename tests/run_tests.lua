@@ -244,6 +244,301 @@ check("merge method recorded", (function()
 end)())
 
 
+-- Phase 3: naming parsers, labels, history, diff (synthetic data)
+for _, fn in ipairs({ "build_dns_query", "ptr_qname",
+    "parse_dns_message", "ptr_hostname", "mdns_observations",
+    "build_ssdp_search", "parse_ssdp_response",
+    "parse_ssdp_description", "build_netbios_query",
+    "parse_netbios_response", "vendor_for_mac",
+    "is_randomized_mac", "apply_names", "display_name",
+    "apply_labels", "encode_labels", "decode_labels",
+    "network_key", "diff_snapshots", "diff_summary",
+    "add_history", "previous_snapshot", "json_decode" }) do
+    check("Core." .. fn .. " defined",
+        type(Core[fn]) == "function")
+end
+
+local function u16t(n)
+    return string.char(math.floor(n / 256) % 256, n % 256)
+end
+local function enc_name(name)
+    local parts = {}
+    for label in name:gmatch("[^%.]+") do
+        parts[#parts + 1] = string.char(#label) .. label
+    end
+    parts[#parts + 1] = "\0"
+    return table.concat(parts)
+end
+
+eq("ptr qname", Core.ptr_qname("192.168.1.20"),
+    "20.1.168.192.in-addr.arpa")
+eq("ptr qname junk", Core.ptr_qname("999.1.1.1"), nil)
+
+-- PTR response with compression pointer to the question name.
+local ptr_query = Core.build_dns_query(0x1234,
+    Core.ptr_qname("192.168.1.20"), 12, { recursion = true })
+check("ptr query header", ptr_query:byte(3) == 0x01)
+local ptr_resp = u16t(0x1234) .. u16t(0x8180) .. u16t(1)
+    .. u16t(1) .. u16t(0) .. u16t(0)
+    .. enc_name("20.1.168.192.in-addr.arpa") .. u16t(12)
+    .. u16t(1)
+    .. "\192\12" .. u16t(12) .. u16t(1)
+    .. "\0\0\0\60" .. u16t(#enc_name("nas.example.local"))
+    .. enc_name("nas.example.local")
+eq("ptr hostname", Core.ptr_hostname(ptr_resp),
+    "nas.example.local")
+eq("ptr broken packet", Core.ptr_hostname("\1\2\3"), nil)
+eq("dns broken packet", Core.parse_dns_message(
+    string.rep("\255", 40)), nil)
+eq("dns empty", Core.parse_dns_message(""), nil)
+
+-- mDNS response: PTR + SRV + A for a synthetic printer.
+local mdns_resp = u16t(0) .. u16t(0x8400) .. u16t(0)
+    .. u16t(3) .. u16t(0) .. u16t(0)
+    .. enc_name("_ipp._tcp.local") .. u16t(12) .. u16t(1)
+    .. "\0\0\0\60"
+    .. u16t(#enc_name("Printer._ipp._tcp.local"))
+    .. enc_name("Printer._ipp._tcp.local")
+    .. enc_name("Printer._ipp._tcp.local") .. u16t(33)
+    .. u16t(1) .. "\0\0\0\60"
+    .. u16t(6 + #enc_name("printer.local"))
+    .. u16t(0) .. u16t(0) .. u16t(631)
+    .. enc_name("printer.local")
+    .. enc_name("printer.local") .. u16t(1) .. u16t(1)
+    .. "\0\0\0\60" .. u16t(4)
+    .. string.char(192, 168, 1, 30)
+local mdns_obs = Core.mdns_observations(mdns_resp)
+eq("mdns obs count", #mdns_obs, 1)
+eq("mdns obs ip", mdns_obs[1] and mdns_obs[1].ip, "192.168.1.30")
+eq("mdns obs host", mdns_obs[1] and mdns_obs[1].hostname,
+    "printer")
+eq("mdns obs service", mdns_obs[1]
+    and mdns_obs[1].services[1], "_ipp._tcp.local")
+eq("mdns broken", #Core.mdns_observations("junk"), 0)
+
+-- SSDP response + description.
+local ssdp = Core.parse_ssdp_response(table.concat({
+    "HTTP/1.1 200 OK",
+    "ST: urn:schemas-upnp-org:device:MediaRenderer:1",
+    "USN: uuid:synthetic-1::urn:schemas-upnp-org:device:"
+        .. "MediaRenderer:1",
+    "LOCATION: http://192.168.1.40:49152/desc.xml",
+    "SERVER: SyntheticOS/1.0 UPnP/1.0",
+    "", "",
+}, "\r\n"), "192.168.1.40")
+check("ssdp parsed", ssdp ~= nil)
+eq("ssdp ip", ssdp and ssdp.ip, "192.168.1.40")
+eq("ssdp hostname unknown in headers",
+    ssdp and ssdp.hostname, nil)
+eq("ssdp junk", Core.parse_ssdp_response("hello",
+    "192.168.1.40"), nil)
+local desc = Core.parse_ssdp_description(
+    "<root><device><friendlyName>Living &amp; TV</friendlyName>"
+    .. "<manufacturer>Synthetic</manufacturer>"
+    .. "<modelName>TV-1</modelName></device></root>")
+eq("ssdp friendly", desc and desc.hostname, "Living & TV")
+eq("ssdp model", desc and desc.model, "TV-1")
+check("ssdp search shape",
+    Core.build_ssdp_search():find("M-SEARCH", 1, true) ~= nil)
+
+-- NetBIOS NBSTAT response with a workstation name.
+local function nb_name_entry(name, suffix, flags)
+    local padded = name .. string.rep(" ", 15 - #name)
+    return padded .. string.char(suffix) .. u16t(flags)
+end
+local nb_query = Core.build_netbios_query(0x4242)
+check("netbios query built", #nb_query > 40)
+local nb_rdata = string.char(2)
+    .. nb_name_entry("SYNTH-PC", 0x00, 0x0400)
+    .. nb_name_entry("WORKGROUP", 0x00, 0x8400)
+    .. string.rep("\0", 6)
+local nb_resp = u16t(0x4242) .. u16t(0x8400) .. u16t(0)
+    .. u16t(1) .. u16t(0) .. u16t(0)
+    .. nb_query:sub(13, 46) -- encoded name only
+    .. u16t(0x0021) .. u16t(0x0001) .. "\0\0\0\0"
+    .. u16t(#nb_rdata) .. nb_rdata
+eq("netbios name", Core.parse_netbios_response(nb_resp),
+    "SYNTH-PC")
+eq("netbios broken", Core.parse_netbios_response("x"), nil)
+
+-- Vendor / randomized MAC.
+eq("vendor raspberry pi",
+    Core.vendor_for_mac("b8:27:eb:00:00:01"), "Raspberry Pi")
+eq("vendor unknown oui",
+    Core.vendor_for_mac("11:22:33:44:55:66"), nil)
+check("randomized mac", Core.is_randomized_mac("02:11:22:33:44:55"))
+check("global mac not randomized",
+    not Core.is_randomized_mac("b8:27:eb:00:00:01"))
+local rv, rnote = Core.vendor_for_mac("02:11:22:33:44:55")
+eq("randomized vendor none", rv, nil)
+check("randomized note", rnote ~= nil)
+
+-- apply_names: sources kept apart, unknown stays unknown.
+local named_snap = {
+    generated_at = "2026-12-25 10:00:00",
+    overview = { ssid = "example-net",
+        subnet = "192.168.1.0/24", gateway = "192.168.1.1" },
+    devices = {
+        { ip = "192.168.1.1", mac = "11:22:33:44:55:66",
+            methods = { "arp" } },
+        { ip = "192.168.1.20", mac = "b8:27:eb:00:00:01",
+            methods = { "arp" } },
+        { ip = "192.168.1.30", mac = "22:33:44:55:66:77",
+            methods = { "arp" } },
+        { ip = "192.168.1.99", mac = "02:11:22:33:44:55",
+            methods = { "arp" } },
+    },
+}
+local named_count = Core.apply_names(named_snap, {
+    { ip = "192.168.1.20", hostname = "nas.example.local",
+        source = "ptr", services = {} },
+    { ip = "192.168.1.20", hostname = "nas",
+        source = "mdns", services = { "_smb._tcp.local" } },
+    { ip = "192.168.1.30", hostname = "printer",
+        source = "mdns", services = { "_ipp._tcp.local" } },
+    { ip = "192.168.1.99", hostname = nil,
+        source = "ssdp", services = { "ssdp:all" } },
+})
+eq("apply_names count", named_count, 2)
+eq("mdns wins display", named_snap.devices[2].hostname, "nas")
+eq("hostname source", named_snap.devices[2].hostname_source,
+    "mdns")
+eq("ptr kept apart", named_snap.devices[2].names.ptr,
+    "nas.example.local")
+eq("vendor applied", named_snap.devices[2].vendor,
+    "Raspberry Pi")
+eq("unknown hostname stays nil",
+    named_snap.devices[4].hostname, nil)
+local disp, disp_src = Core.display_name(named_snap.devices[4])
+eq("display unknown", disp, "名前不明")
+eq("display unknown source", disp_src, nil)
+check("ssdp method recorded", (function()
+    for _, m in ipairs(named_snap.devices[4].methods) do
+        if m == "ssdp" then return true end
+    end
+    return false
+end)())
+
+-- Labels round-trip (tab/newline in values must survive).
+local labels = {
+    ["b8:27:eb:00:00:01"] = { label = "書斎のPi",
+        note = "固定IP\t要確認" },
+}
+local labels_back = Core.decode_labels(Core.encode_labels(labels))
+eq("label roundtrip",
+    labels_back["b8:27:eb:00:00:01"].label, "書斎のPi")
+eq("label note roundtrip",
+    labels_back["b8:27:eb:00:00:01"].note, "固定IP\t要確認")
+Core.apply_labels(named_snap, labels_back)
+eq("label applied", named_snap.devices[2].label, "書斎のPi")
+eq("label display wins",
+    (Core.display_name(named_snap.devices[2])), "書斎のPi")
+eq("decode labels junk", next(Core.decode_labels("junk")), nil)
+
+-- Diff: new / missing / ip change / hostname change.
+local prev_snap = {
+    generated_at = "2026-12-24 10:00:00",
+    overview = named_snap.overview,
+    devices = {
+        { ip = "192.168.1.1", mac = "11:22:33:44:55:66" },
+        { ip = "192.168.1.20", mac = "b8:27:eb:00:00:01",
+            hostname = "old-nas" },
+        { ip = "192.168.1.50", mac = "33:44:55:66:77:88",
+            hostname = "gone" },
+    },
+}
+local curr_snap = {
+    generated_at = "2026-12-25 10:00:00",
+    overview = named_snap.overview,
+    devices = {
+        { ip = "192.168.1.1", mac = "11:22:33:44:55:66" },
+        { ip = "192.168.1.21", mac = "b8:27:eb:00:00:01",
+            hostname = "nas" },
+        { ip = "192.168.1.30", mac = "22:33:44:55:66:77",
+            hostname = "printer" },
+    },
+}
+local diff = Core.diff_snapshots(prev_snap, curr_snap)
+eq("diff new", #diff.new, 1)
+eq("diff missing", #diff.missing, 1)
+eq("diff ip changed", #diff.ip_changed, 1)
+eq("diff ip from", diff.ip_changed[1].from, "192.168.1.20")
+eq("diff hostname changed", #diff.hostname_changed, 1)
+eq("diff state new", curr_snap.devices[3].state, "新規")
+eq("diff state known", curr_snap.devices[2].state, "既知")
+local summary = Core.diff_summary(diff)
+check("diff summary missing wording", (function()
+    for _, line in ipairs(summary) do
+        if line:find("今回未観測", 1, true)
+            and line:find("消えたとは限らない", 1, true) then
+            return true
+        end
+    end
+    return false
+end)())
+local diff_first = Core.diff_snapshots(nil, curr_snap)
+eq("diff first run all new", #diff_first.new, 3)
+
+-- History: same-network previous, pruning.
+local history = {}
+local function hist_snap(at, ssid)
+    return { generated_at = at,
+        overview = { ssid = ssid,
+            subnet = "192.168.1.0/24",
+            gateway = "192.168.1.1" },
+        devices = { { ip = "192.168.1.1",
+            mac = "11:22:33:44:55:66" } } }
+end
+eq("history first prev nil",
+    Core.add_history(history, hist_snap("t1", "net-a"), 3), nil)
+local prev_found = Core.add_history(history,
+    hist_snap("t2", "net-a"), 3)
+eq("history prev same network",
+    prev_found and prev_found.generated_at, "t1")
+eq("history other network prev nil",
+    Core.add_history(history, hist_snap("t3", "net-b"), 3), nil)
+Core.add_history(history, hist_snap("t4", "net-a"), 3)
+eq("history pruned", #history, 3)
+eq("history oldest dropped", history[1].generated_at, "t2")
+check("network key differs by ssid",
+    Core.network_key(hist_snap("x", "net-a"))
+        ~= Core.network_key(hist_snap("x", "net-b")))
+
+-- JSON round-trip through our own encoder/decoder.
+local encoded = Core.export_json({
+    schema_version = 1, name = "例 \"quoted\"",
+    list = { 1, 2.5, true }, nested = { a = "b" },
+})
+local decoded = Core.json_decode(encoded)
+eq("json roundtrip name", decoded and decoded.name,
+    "例 \"quoted\"")
+eq("json roundtrip number", decoded and decoded.list[2], 2.5)
+eq("json roundtrip bool", decoded and decoded.list[3], true)
+eq("json roundtrip nested",
+    decoded and decoded.nested.a, "b")
+eq("json decode junk", Core.json_decode("{oops"), nil)
+
+-- Export carries name/source/label/vendor now.
+curr_snap.devices[2].label = "書斎のPi"
+curr_snap.devices[2].hostname_source = "mdns"
+curr_snap.diff_summary = summary
+local csv2 = Core.export_csv(curr_snap)
+check("csv header phase3",
+    csv2:find("hostname,hostname_source,label", 1, true) ~= nil)
+check("csv label", csv2:find("書斎のPi", 1, true) ~= nil)
+local md2 = Core.export_markdown({
+    generated_at = "2026-12-25 10:00:00",
+    overview = { ssid = "example-net", dns = {} },
+    devices = curr_snap.devices,
+    diff_summary = summary,
+    note = "note", unknown = { "DHCPサーバー" },
+})
+check("md diff section",
+    md2:find("## 前回との差分", 1, true) ~= nil)
+check("md name with source",
+    md2:find("書斎のPi（ラベル）", 1, true) ~= nil)
+
+
 if failures > 0 then
     print(failures .. " failures")
     os.exit(1)

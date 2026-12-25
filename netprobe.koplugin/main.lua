@@ -19,6 +19,7 @@ local Font = require("ui/font")
 local Geom = require("ui/geometry")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local InputDialog = require("ui/widget/inputdialog")
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -41,6 +42,7 @@ local DARK_GRAY = Blitbuffer.COLOR_DARK_GRAY or GRAY
 local TABS = {
     { id = "overview", label = "概要" },
     { id = "devices", label = "機器" },
+    { id = "history", label = "履歴" },
     { id = "export", label = "出力" },
     { id = "settings", label = "設定" },
     { id = "close", label = "閉じる" },
@@ -141,6 +143,39 @@ local function export_snapshot(snapshot)
 end
 
 --------------------------------------------------------------------------
+-- Labels and history (outside the plugin folder, kept on update)
+--------------------------------------------------------------------------
+
+local function labels_path()
+    return output_dir() .. "/labels.txt"
+end
+
+local function history_path()
+    return output_dir() .. "/history.json"
+end
+
+local function write_file(path, body)
+    ensure_dir(output_dir())
+    local f = io.open(path, "wb")
+    if not f then return false end
+    f:write(body)
+    f:close()
+    return true
+end
+
+local function load_labels()
+    return Core.decode_labels(read_file(labels_path()))
+end
+
+local function load_history()
+    local data = Core.json_decode(read_file(history_path()))
+    if data and type(data.snapshots) == "table" then
+        return data.snapshots
+    end
+    return {}
+end
+
+--------------------------------------------------------------------------
 -- Drawing helpers
 --------------------------------------------------------------------------
 
@@ -226,6 +261,10 @@ function Frame:init()
     }
     self.tab = "overview"
     self.snapshot = nil
+    self.detail = nil
+    self.naming = nil
+    self.labels = load_labels()
+    self.history = load_history()
     self.scan = nil
     self.scan_status = nil
     self.device_page = 1
@@ -255,13 +294,52 @@ function Frame:_layout()
     }
 end
 
+function Frame:_apply_local_data()
+    if not self.snapshot then return end
+    Core.apply_names(self.snapshot, {})
+    Core.apply_labels(self.snapshot, self.labels)
+    local prev = Core.previous_snapshot(
+        self.history, self.snapshot)
+    if prev then
+        local diff = Core.diff_snapshots(prev, self.snapshot)
+        self.snapshot.diff_summary = Core.diff_summary(diff)
+    end
+end
+
+-- Save the current snapshot to history (deep copy via JSON so
+-- later naming edits do not mutate the stored entry), replacing
+-- an entry from the same collection, and refresh the diff.
+function Frame:_save_history()
+    if not self.snapshot then return end
+    local entry = Core.json_decode(
+        Core.export_json(self.snapshot))
+    if not entry then return end
+    entry.diff_summary = nil
+    local key = Core.network_key(entry)
+    local last = self.history[#self.history]
+    if last and last.network_key == key
+        and last.generated_at == entry.generated_at then
+        table.remove(self.history)
+    end
+    local prev = Core.add_history(self.history, entry, 50)
+    write_file(history_path(), Core.export_json{
+        snapshots = self.history })
+    if prev then
+        local diff = Core.diff_snapshots(prev, self.snapshot)
+        self.snapshot.diff_summary = Core.diff_summary(diff)
+    end
+end
+
 function Frame:refresh_data()
     self:_cancel_scan(true)
+    self:_cancel_naming(true)
+    self.detail = nil
     self.scan_status = nil
     self.device_page = 1
     local ok, snapshot = pcall(collect_snapshot)
     if ok and snapshot then
         self.snapshot = snapshot
+        self:_apply_local_data()
         self.status = nil
     else
         logger.warn("netprobe: collect failed:", snapshot)
@@ -279,9 +357,11 @@ function Frame:onTap(ges)
         if not tab then return true end
         if tab.id == "close" then
             self:_cancel_scan(true)
+            self:_cancel_naming(true)
             if self.on_close then self.on_close() end
         else
             self.tab = tab.id
+            self.detail = nil
             UIManager:setDirty(self, "full")
         end
         return true
@@ -534,11 +614,416 @@ function Frame:_finish_scan()
             .. "クライアント分離や別VLANの機器は"
             .. "現れない場合がある。"
     end
+    self:_apply_local_data()
+    self:_save_history()
     self.device_page = 1
     self.scan_status = string.format(
         "標準走査が終わった。観測 %d 件（新規 %d 件）。",
         self.snapshot and #self.snapshot.devices or 0, added)
     UIManager:setDirty(self, "full")
+end
+
+--------------------------------------------------------------------------
+-- Naming discovery (explicit action only): DNS PTR reverse
+-- lookup, NetBIOS node status, mDNS and SSDP queries, in that
+-- order, each with a short collection window. Names keep their
+-- source; devices that answer nothing stay "名前不明".
+-- DHCP lease data cannot be read from this client (SPEC 2/8),
+-- so it is never inferred from naming results.
+--------------------------------------------------------------------------
+
+local NAMING_PHASES = {
+    { id = "ptr", label = "逆引き", seconds = 1.5 },
+    { id = "netbios", label = "NetBIOS", seconds = 1.5 },
+    { id = "mdns", label = "mDNS", seconds = 2.0 },
+    { id = "ssdp", label = "SSDP", seconds = 2.5 },
+}
+
+function Frame:request_naming()
+    if self.naming then
+        self:_cancel_naming(false)
+        return
+    end
+    if not self.snapshot then return end
+    local ok, socket = pcall(require, "socket")
+    if not ok or not socket or not socket.udp then
+        self.scan_status = "名前調査できない: socket不可"
+        UIManager:setDirty(self, "full")
+        return
+    end
+    self.naming = {
+        socket = socket, phase = 0, observations = {},
+        ssdp_locations = {}, by_id = {},
+    }
+    self:_naming_next_phase()
+end
+
+function Frame:_cancel_naming(silent)
+    if not self.naming then return end
+    if self.naming.udp then
+        pcall(function() self.naming.udp:close() end)
+    end
+    self.naming = nil
+    if not silent then
+        self.scan_status = "名前調査を中止した。"
+        UIManager:setDirty(self, "full")
+    end
+end
+
+function Frame:_naming_send(udp, data, ip, port)
+    pcall(function() udp:sendto(data, ip, port) end)
+end
+
+function Frame:_naming_next_phase()
+    local naming = self.naming
+    if not naming then return end
+    if naming.udp then
+        pcall(function() naming.udp:close() end)
+        naming.udp = nil
+    end
+    naming.phase = naming.phase + 1
+    local phase = NAMING_PHASES[naming.phase]
+    if not phase then
+        self:_naming_fetch_ssdp_names()
+        return
+    end
+    local socket = naming.socket
+    local udp = socket.udp()
+    if not udp then
+        self:_cancel_naming(true)
+        self.scan_status = "名前調査できない: UDP不可"
+        UIManager:setDirty(self, "full")
+        return
+    end
+    udp:settimeout(0)
+    pcall(function() udp:setsockname("*", 0) end)
+    pcall(function() udp:setoption("broadcast", true) end)
+    naming.udp = udp
+    naming.by_id = {}
+    local snap = self.snapshot
+    if phase.id == "ptr" then
+        local dns = snap.overview.dns
+            and snap.overview.dns[1]
+        if dns then
+            for i, d in ipairs(snap.devices) do
+                naming.by_id[i] = d.ip
+                self:_naming_send(udp, Core.build_dns_query(
+                    i, Core.ptr_qname(d.ip), 12,
+                    { recursion = true }), dns, 53)
+            end
+        end
+    elseif phase.id == "netbios" then
+        for i, d in ipairs(snap.devices) do
+            naming.by_id[i] = d.ip
+            self:_naming_send(udp,
+                Core.build_netbios_query(i), d.ip, 137)
+        end
+    elseif phase.id == "mdns" then
+        for _, svc in ipairs({ "_services._dns-sd._udp",
+            "_http._tcp", "_smb._tcp", "_ipp._tcp",
+            "_airplay._tcp", "_googlecast._tcp" }) do
+            self:_naming_send(udp, Core.build_dns_query(
+                0, svc .. ".local", 12,
+                { unicast_response = true }),
+                "224.0.0.251", 5353)
+        end
+    elseif phase.id == "ssdp" then
+        self:_naming_send(udp, Core.build_ssdp_search(),
+            "239.255.255.250", 1900)
+    end
+    local now = socket.gettime and socket.gettime() or os.time()
+    naming.deadline = now + phase.seconds
+    self.scan_status = string.format(
+        "名前調査中: %s（%d/%d）…", phase.label,
+        naming.phase, #NAMING_PHASES)
+    UIManager:setDirty(self, "full")
+    UIManager:scheduleIn(0.1,
+        function() self:_naming_step() end)
+end
+
+function Frame:_naming_step()
+    local naming = self.naming
+    if not naming then return end
+    local phase = NAMING_PHASES[naming.phase]
+    local socket = naming.socket
+    local ok, err = pcall(function()
+        while true do
+            local data, from_ip = naming.udp:receivefrom()
+            if not data then break end
+            if phase.id == "ptr" then
+                local msg = Core.parse_dns_message(data)
+                local host = Core.ptr_hostname(data)
+                local ip = msg and naming.by_id[msg.id]
+                if host and ip then
+                    naming.observations[
+                        #naming.observations + 1] = {
+                        ip = ip, hostname = host,
+                        source = "ptr", services = {} }
+                end
+            elseif phase.id == "netbios" then
+                local name =
+                    Core.parse_netbios_response(data)
+                if name and from_ip then
+                    naming.observations[
+                        #naming.observations + 1] = {
+                        ip = from_ip, hostname = name,
+                        source = "netbios", services = {} }
+                end
+            elseif phase.id == "mdns" then
+                for _, obs in ipairs(
+                        Core.mdns_observations(data)) do
+                    naming.observations[
+                        #naming.observations + 1] = obs
+                end
+            elseif phase.id == "ssdp" then
+                local obs = Core.parse_ssdp_response(
+                    data, from_ip)
+                if obs then
+                    naming.observations[
+                        #naming.observations + 1] = obs
+                    if obs.location then
+                        naming.ssdp_locations[from_ip] =
+                            obs.location
+                    end
+                end
+            end
+        end
+    end)
+    if not ok then
+        logger.warn("netprobe naming failed:", err)
+    end
+    local now = socket.gettime and socket.gettime() or os.time()
+    if now >= naming.deadline then
+        self:_naming_next_phase()
+        return
+    end
+    UIManager:scheduleIn(0.15,
+        function() self:_naming_step() end)
+end
+
+-- SSDP friendlyName lives in the LOCATION description document;
+-- fetch at most 8, one per scheduled step, short timeout.
+function Frame:_naming_fetch_ssdp_names()
+    local naming = self.naming
+    if not naming then return end
+    naming.ssdp_queue = naming.ssdp_queue or (function()
+        local queue = {}
+        for ip, url in pairs(naming.ssdp_locations) do
+            queue[#queue + 1] = { ip = ip, url = url }
+            if #queue >= 8 then break end
+        end
+        return queue
+    end)()
+    local item = table.remove(naming.ssdp_queue, 1)
+    if not item then
+        self:_finish_naming()
+        return
+    end
+    self.scan_status = "名前調査中: SSDP機器名…"
+    UIManager:setDirty(self, "full")
+    UIManager:scheduleIn(0.1, function()
+        if not self.naming then return end
+        local ok, body = pcall(function()
+            local http = require("socket.http")
+            local ltn12 = require("ltn12")
+            if http.TIMEOUT then http.TIMEOUT = 2 end
+            local chunks = {}
+            local _, code = http.request{
+                url = item.url,
+                sink = ltn12.sink.table(chunks),
+            }
+            if code == 200 then
+                return table.concat(chunks)
+            end
+            return nil
+        end)
+        if ok and body then
+            local desc = Core.parse_ssdp_description(body)
+            if desc then
+                naming.observations[
+                    #naming.observations + 1] = {
+                    ip = item.ip, hostname = desc.hostname,
+                    source = "ssdp",
+                    services = { desc.model
+                        and ("model: " .. desc.model)
+                        or "UPnP" } }
+            end
+        end
+        self:_naming_fetch_ssdp_names()
+    end)
+end
+
+function Frame:_finish_naming()
+    local naming = self.naming
+    self.naming = nil
+    if naming and naming.udp then
+        pcall(function() naming.udp:close() end)
+    end
+    local named = 0
+    if self.snapshot and naming then
+        named = Core.apply_names(
+            self.snapshot, naming.observations)
+        Core.apply_labels(self.snapshot, self.labels)
+        self:_save_history()
+    end
+    local unknown = 0
+    if self.snapshot then
+        for _, d in ipairs(self.snapshot.devices) do
+            if not d.hostname and not d.label then
+                unknown = unknown + 1
+            end
+        end
+    end
+    self.scan_status = string.format(
+        "名前調査が終わった。名前が分かった機器 %d 件、"
+        .. "名前不明 %d 件（出典は機器詳細に表示）。",
+        named, unknown)
+    UIManager:setDirty(self, "full")
+end
+
+--------------------------------------------------------------------------
+-- Device detail, label editing, history
+--------------------------------------------------------------------------
+
+function Frame:_edit_label(device, field)
+    if not device.mac then
+        UIManager:show(InfoMessage:new{
+            text = "MACが不明な機器にはラベルを付けられない。" })
+        return
+    end
+    local dialog
+    dialog = InputDialog:new{
+        title = field == "label" and "ラベル" or "メモ",
+        input = device[field] or "",
+        input_hint = field == "label"
+            and "例: 書斎のNAS" or "任意のメモ",
+        buttons = { {
+            { text = "キャンセル",
+              callback = function()
+                  UIManager:close(dialog) end },
+            { text = "保存",
+              callback = function()
+                  local text = Core.trim(
+                      dialog:getInputText())
+                  UIManager:close(dialog)
+                  local mac = device.mac:lower()
+                  local entry = self.labels[mac] or {}
+                  entry[field] = text
+                  if entry.label or entry.note then
+                      self.labels[mac] = entry
+                  else
+                      self.labels[mac] = nil
+                  end
+                  write_file(labels_path(),
+                      Core.encode_labels(self.labels))
+                  device[field] = text
+                  UIManager:setDirty(self, "full")
+              end },
+        } },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function Frame:_paint_detail(bb, L)
+    local y = self:_header(bb, L)
+    local d = self.detail
+    local name, source = Core.display_name(d)
+    draw_fit(bb, name, L.margin, y, L.w - 2 * L.margin,
+        math.floor(40 * L.scale), true, BLACK)
+    y = y + math.floor(80 * L.scale)
+    y = self:_row(bb, L, y, "IPアドレス", d.ip)
+    y = self:_row(bb, L, y, "MACアドレス", d.mac)
+    y = self:_row(bb, L, y, "ベンダー推定",
+        d.vendor or d.mac_note)
+    y = self:_row(bb, L, y, "状態", d.state or d.role)
+    if d.names then
+        for _, src in ipairs(
+                { "mdns", "ptr", "netbios", "ssdp" }) do
+            if d.names[src] then
+                y = self:_row(bb, L, y,
+                    Core.NAME_SOURCES[src], d.names[src])
+            end
+        end
+    end
+    if not d.hostname then
+        y = self:_row(bb, L, y, "ホスト名",
+            "不明（逆引き・mDNS・SSDP・NetBIOSで未取得）")
+    end
+    if d.services and #d.services > 0 then
+        y = self:_row(bb, L, y, "サービス",
+            table.concat(d.services, "、"))
+    end
+    if d.ssdp_server then
+        y = self:_row(bb, L, y, "SSDP応答", d.ssdp_server)
+    end
+    y = self:_row(bb, L, y, "観測方法",
+        table.concat(d.methods or {}, "、"))
+    y = self:_row(bb, L, y, "初回観測", d.first_seen)
+    y = self:_row(bb, L, y, "最終観測", d.last_seen)
+    y = self:_row(bb, L, y, "ラベル", d.label)
+    y = self:_row(bb, L, y, "メモ", d.note)
+    y = y + math.floor(16 * L.scale)
+    y = self:_half_buttons(bb, L, y, "ラベル編集", function()
+        self:_edit_label(d, "label")
+    end, "メモ編集", function()
+        self:_edit_label(d, "note")
+    end)
+    self:_action_button(bb, L, y, "機器一覧へ戻る", function()
+        self.detail = nil
+        UIManager:setDirty(self, "full")
+    end, false)
+end
+
+function Frame:_paint_history(bb, L)
+    local y = self:_header(bb, L)
+    draw_text(bb, string.format("履歴 %d 件（直近50件まで）",
+        #self.history), L.margin, y,
+        math.floor(27 * L.scale), true, BLACK)
+    y = y + math.floor(64 * L.scale)
+    if self.snapshot and self.snapshot.diff_summary then
+        draw_text(bb, "前回との差分", L.margin, y,
+            math.floor(25 * L.scale), true, BLACK)
+        y = y + math.floor(52 * L.scale)
+        for _, line in ipairs(self.snapshot.diff_summary) do
+            draw_fit(bb, "・" .. line, L.margin, y,
+                L.w - 2 * L.margin,
+                math.floor(23 * L.scale), false, BLACK)
+            y = y + math.floor(44 * L.scale)
+            if y > L.content_h - math.floor(320 * L.scale) then
+                break
+            end
+        end
+        y = y + math.floor(20 * L.scale)
+    else
+        draw_text(bb, "前回スナップショットはまだない。",
+            L.margin, y, math.floor(23 * L.scale),
+            false, DARK_GRAY)
+        draw_text(bb, "標準走査か名前調査で履歴に残る。",
+            L.margin, y + math.floor(42 * L.scale),
+            math.floor(23 * L.scale), false, DARK_GRAY)
+        y = y + math.floor(110 * L.scale)
+    end
+    draw_text(bb, "スナップショット（新しい順）",
+        L.margin, y, math.floor(25 * L.scale), true, BLACK)
+    y = y + math.floor(56 * L.scale)
+    local shown = 0
+    for i = #self.history, 1, -1 do
+        local h = self.history[i]
+        local o = h.overview or {}
+        draw_fit(bb, string.format("%s　%s　機器%d件",
+            tostring(h.generated_at),
+            tostring(o.ssid or "SSID不明"),
+            #(h.devices or {})), L.margin, y,
+            L.w - 2 * L.margin, math.floor(23 * L.scale),
+            false, BLACK)
+        y = y + math.floor(46 * L.scale)
+        shown = shown + 1
+        if shown >= 10
+            or y > L.content_h - math.floor(60 * L.scale) then
+            break
+        end
+    end
 end
 
 function Frame:_paint_overview(bb, L)
@@ -599,7 +1084,7 @@ function Frame:_paint_devices(bb, L)
             math.floor(32 * L.scale), false, DARK_GRAY)
         return
     end
-    local per_page = 8
+    local per_page = 6
     local pages = math.max(1,
         math.ceil(#snap.devices / per_page))
     if self.device_page > pages then
@@ -620,15 +1105,30 @@ function Frame:_paint_devices(bb, L)
     local last = math.min(#snap.devices, first + per_page - 1)
     for i = first, last do
         local d = snap.devices[i]
-        local line = d.ip
-            .. (d.role and ("　" .. d.role) or "")
+        local name, source = Core.display_name(d)
+        local line = name .. "　" .. d.ip
         draw_fit(bb, line, L.margin, y,
             L.w - 2 * L.margin, math.floor(30 * L.scale),
             true, BLACK)
-        draw_fit(bb, d.mac or "MAC不明",
+        local sub = (d.mac or "MAC不明")
+            .. (d.vendor and ("　" .. d.vendor) or "")
+            .. (source and ("　出典: "
+                .. (Core.NAME_SOURCES[source] or source))
+                or "")
+            .. (d.state and ("　" .. d.state) or "")
+        draw_fit(bb, sub,
             L.margin, y + math.floor(52 * L.scale),
             L.w - 2 * L.margin, math.floor(24 * L.scale),
             false, DARK_GRAY)
+        local device = d
+        self.buttons[#self.buttons + 1] = {
+            rect = { x = L.margin, y = y,
+                w = L.w - 2 * L.margin, h = row_h },
+            action = function()
+                self.detail = device
+                UIManager:setDirty(self, "full")
+            end,
+        }
         y = y + row_h
         bb:paintRect(L.margin, y - math.floor(14 * L.scale),
             L.w - 2 * L.margin, 1, LIGHT_GRAY)
@@ -640,17 +1140,19 @@ function Frame:_paint_devices(bb, L)
             false, DARK_GRAY)
         y = y + math.floor(76 * L.scale)
     else
-        draw_text(bb, "ARPで観測できた範囲のみ。標準走査で",
+        draw_text(bb, "ARPで観測できた範囲のみ。行を押すと詳細。",
             L.margin, y, math.floor(22 * L.scale),
             false, DARK_GRAY)
-        draw_text(bb, "サブネット内へ接続を試みて集め直せる。",
+        draw_text(bb, "名前調査は明示操作のときだけ行う。",
             L.margin, y + math.floor(38 * L.scale),
             math.floor(22 * L.scale), false, DARK_GRAY)
         y = y + math.floor(92 * L.scale)
     end
-    y = self:_action_button(bb, L, y,
-        self.scan and "標準走査を中止" or "標準走査",
-        function() self:request_scan() end, not self.scan)
+    y = self:_half_buttons(bb, L, y,
+        self.scan and "走査を中止" or "標準走査",
+        function() self:request_scan() end,
+        self.naming and "調査を中止" or "名前を調べる",
+        function() self:request_naming() end)
     if pages > 1 then
         y = self:_half_buttons(bb, L, y, "前へ", function()
             if self.device_page > 1 then
@@ -731,8 +1233,9 @@ function Frame:_paint_settings(bb, L)
         end, false)
     local notes = {
         "接続中ネットワークの概要と、観測できた",
-        "機器の一覧を表示し、CSV・JSON・Markdownで",
-        "保存する。DHCPサーバーとリース期限は",
+        "機器の名前・ラベル・履歴・差分を表示し、",
+        "CSV・JSON・Markdownで保存する。",
+        "DHCPサーバーとリース期限は",
         "この端末では取得できないため「不明」と",
         "表示する。設定変更は行わず、Wi-Fiの",
         "資格情報も読まない。",
@@ -770,8 +1273,12 @@ function Frame:paintTo(bb, x, y)
         self.dimen.w, self.dimen.h = L.w, L.h
         self.buttons = {}
         bb:paintRect(0, 0, L.w, L.h, WHITE)
-        if self.tab == "devices" then
+        if self.tab == "devices" and self.detail then
+            self:_paint_detail(bb, L)
+        elseif self.tab == "devices" then
             self:_paint_devices(bb, L)
+        elseif self.tab == "history" then
+            self:_paint_history(bb, L)
         elseif self.tab == "export" then
             self:_paint_export(bb, L)
         elseif self.tab == "settings" then
