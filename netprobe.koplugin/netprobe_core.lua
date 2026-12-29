@@ -12,7 +12,7 @@ file), so snapshots record them as unknown rather than guessing.
 
 local Core = {}
 
-Core.VERSION = "0.4.0"
+Core.VERSION = "0.4.1"
 
 --------------------------------------------------------------------------
 -- Small helpers (formerly in the Phase 0 probe module, removed in
@@ -1353,6 +1353,52 @@ function Core.diff_summary(diff)
         lines[1] = "前回から変化なし"
     end
     return lines
+end
+
+--------------------------------------------------------------------------
+-- Light mode for low-resolution / low-DPI devices (Kindle Basic
+-- 7th gen: 600x800, 167 ppi). Layout positions scale by pixel
+-- ratio from the 1072x1448 PW3 reference, but font sizes are
+-- points that KOReader converts through the panel DPI, so text
+-- would shrink twice without font_factor. Pure and unit-tested;
+-- same approach as astroframe.
+--------------------------------------------------------------------------
+
+function Core.estimate_dpi(width, height)
+    local long = math.max(width or 0, height or 0)
+    if long <= 1000 then return 167 end
+    if long <= 1200 then return 212 end
+    return 300
+end
+
+function Core.is_low_res(width, height, model)
+    if math.max(width or 0, height or 0) < 1000 then
+        return true
+    end
+    if type(model) == "string"
+        and model:lower():find("basic", 1, true) then
+        return true
+    end
+    return false
+end
+
+-- setting: "auto" / "on" / "off"; unknown behaves as "auto".
+function Core.light_mode(setting, width, height, model)
+    if setting == "on" then return true end
+    if setting == "off" then return false end
+    return Core.is_low_res(width, height, model)
+end
+
+-- 300/dpi restores the physical text size of the 300 ppi
+-- reference panel (600x800/167ppi: 0.55 * 300/167 = 0.99 of the
+-- nominal point size). Capped at 1.8, floored at 1 so the PW3
+-- renders exactly as before.
+function Core.font_factor(dpi)
+    if not dpi or dpi <= 0 then return 1 end
+    local factor = 300 / dpi
+    if factor < 1 then return 1 end
+    if factor > 1.8 then return 1.8 end
+    return factor
 end
 
 return Core

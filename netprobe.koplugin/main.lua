@@ -167,6 +167,16 @@ local function load_labels()
     return Core.decode_labels(read_file(labels_path()))
 end
 
+local function light_mode_path()
+    return output_dir() .. "/light_mode.txt"
+end
+
+local function load_light_mode_setting()
+    local v = Core.trim(read_file(light_mode_path()) or "")
+    if v == "on" or v == "off" then return v end
+    return "auto"
+end
+
 local function load_history()
     local data = Core.json_decode(read_file(history_path()))
     if data and type(data.snapshots) == "table" then
@@ -179,8 +189,25 @@ end
 -- Drawing helpers
 --------------------------------------------------------------------------
 
+-- Font point-size multiplier for low-DPI panels, set by
+-- Frame:_layout. Callers pass size * layout_scale (pixel ratio);
+-- without this the point size is converted through the panel DPI
+-- a second time and text on a 600x800/167ppi Kindle Basic
+-- renders at about half the physical size. PW3 factor is 1.
+local font_factor = 1
+local face_cache = {}
+local function face_for(bold, size)
+    local pts = math.max(6, math.floor(size * font_factor + 0.5))
+    local key = (bold and "t" or "c") .. pts
+    if not face_cache[key] then
+        face_cache[key] = Font:getFace(
+            bold and "tfont" or "cfont", pts)
+    end
+    return face_cache[key]
+end
+
 local function draw_text(bb, text, x, y, size, bold, color)
-    local face = Font:getFace(bold and "tfont" or "cfont", size)
+    local face = face_for(bold, size)
     local w = TextWidget:new{
         text = text, face = face, fgcolor = color or BLACK,
     }
@@ -190,11 +217,21 @@ local function draw_text(bb, text, x, y, size, bold, color)
     return dimen
 end
 
+local dimen_cache = {}
+local dimen_cache_n = 0
 local function text_dimen(text, size, bold)
-    local face = Font:getFace(bold and "tfont" or "cfont", size)
-    local w = TextWidget:new{ text = text, face = face }
+    local key = (bold and "t" or "c") .. size .. "\0" .. text
+    local cached = dimen_cache[key]
+    if cached then return cached end
+    local w = TextWidget:new{
+        text = text, face = face_for(bold, size) }
     local dimen = w:getSize()
     if w.free then w:free() end
+    if dimen_cache_n > 600 then
+        dimen_cache, dimen_cache_n = {}, 0
+    end
+    dimen_cache[key] = dimen
+    dimen_cache_n = dimen_cache_n + 1
     return dimen
 end
 
@@ -263,6 +300,8 @@ function Frame:init()
     self.snapshot = nil
     self.detail = nil
     self.naming = nil
+    self.light_setting = load_light_mode_setting()
+    self.dirty_count = 0
     self.labels = load_labels()
     self.history = load_history()
     self.scan = nil
@@ -282,16 +321,53 @@ function Frame:init()
     UIManager:scheduleIn(0.3, function() self:refresh_data() end)
 end
 
+function Frame:_dpi(w, h)
+    local dpi = nil
+    if Screen.getDPI then
+        local ok, v = pcall(function() return Screen:getDPI() end)
+        if ok then dpi = tonumber(v) end
+    end
+    dpi = dpi or tonumber(Screen.dpi) or tonumber(Device.dpi)
+    if not dpi or dpi <= 0 then
+        dpi = Core.estimate_dpi(w, h)
+    end
+    return dpi
+end
+
+function Frame:_light(w, h)
+    return Core.light_mode(self.light_setting or "auto",
+        w or Screen:getWidth(), h or Screen:getHeight(),
+        Device.model)
+end
+
 -- Layout scaled from the PW3 portrait panel (1072x1448).
+-- Positions use the pixel ratio; font sizes additionally get
+-- the DPI factor so physical text size matches on low-DPI
+-- panels. Light mode also trims redraws and concurrency.
 function Frame:_layout()
     local w, h = Screen:getWidth(), Screen:getHeight()
     local scale = math.min(w / 1072, h / 1448)
     local bar_h = math.floor(96 * scale)
+    font_factor = Core.font_factor(self:_dpi(w, h))
     return {
         w = w, h = h, scale = scale,
         bar_h = bar_h, content_h = h - bar_h,
         margin = math.floor(48 * scale),
+        light = self:_light(w, h),
     }
+end
+
+-- Routine redraws: full refresh is slow on the Basic panel, so
+-- light mode uses the UI waveform and only forces a full
+-- refresh every tenth redraw to clear ghosting.
+function Frame:_dirty(force_full)
+    self.dirty_count = (self.dirty_count or 0) + 1
+    if force_full or not self:_light()
+        or self.dirty_count % 10 == 0 then
+        UIManager:setDirty(self, "full")
+    else
+        UIManager:setDirty(self, "ui")
+    end
 end
 
 function Frame:_apply_local_data()
@@ -345,7 +421,7 @@ function Frame:refresh_data()
         logger.warn("netprobe: collect failed:", snapshot)
         self.status = "取得に失敗した。再読み込みを試してほしい。"
     end
-    UIManager:setDirty(self, "full")
+    self:_dirty()
 end
 
 function Frame:onTap(ges)
@@ -362,7 +438,7 @@ function Frame:onTap(ges)
         else
             self.tab = tab.id
             self.detail = nil
-            UIManager:setDirty(self, "full")
+            self:_dirty(true)
         end
         return true
     end
@@ -453,7 +529,7 @@ function Frame:request_scan()
         snap.overview.ipv4, snap.overview.prefix)
     if not targets then
         self.scan_status = "標準走査できない: " .. tostring(info)
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         return
     end
     local flag = io.open(self:_scan_flag_path(), "rb")
@@ -484,7 +560,7 @@ function Frame:_start_scan(targets, info)
     local ok, socket = pcall(require, "socket")
     if not ok or not socket or not socket.tcp then
         self.scan_status = "標準走査できない: socket不可"
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         return
     end
     self.scan = {
@@ -495,7 +571,7 @@ function Frame:_start_scan(targets, info)
         "標準走査中 0/%d（%s/%d%s）", #targets,
         info.network, info.prefix,
         info.limited and "、広いため/24に限定" or "")
-    UIManager:setDirty(self, "full")
+    self:_dirty()
     UIManager:scheduleIn(0.1, function() self:_scan_step() end)
 end
 
@@ -508,7 +584,7 @@ function Frame:_cancel_scan(silent)
     if not silent then
         self.scan_status = "標準走査を中止した。"
             .. "機器一覧は中止時点のARPのままである。"
-        UIManager:setDirty(self, "full")
+        self:_dirty()
     end
 end
 
@@ -519,7 +595,9 @@ function Frame:_scan_step()
         local socket = scan.socket
         local now = socket.gettime and socket.gettime()
             or os.time()
-        while #scan.pending < SCAN_IN_FLIGHT
+        local in_flight = self:_light()
+            and 12 or SCAN_IN_FLIGHT
+        while #scan.pending < in_flight
                 and scan.index <= #scan.targets do
             local ip = scan.targets[scan.index]
             scan.index = scan.index + 1
@@ -548,7 +626,8 @@ function Frame:_scan_step()
                 socks[#socks + 1] = entry.sock
                 by_sock[entry.sock] = entry
             end
-            local _, writable = socket.select(nil, socks, 0.2)
+            local _, writable = socket.select(nil, socks,
+                self:_light() and 0.1 or 0.2)
             local done = {}
             if writable then
                 for _, sock in ipairs(writable) do
@@ -571,7 +650,7 @@ function Frame:_scan_step()
         logger.warn("netprobe scan failed:", err)
         self:_cancel_scan(true)
         self.scan_status = "標準走査に失敗した: " .. tostring(err)
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         return
     end
     if scan.index > #scan.targets and #scan.pending == 0 then
@@ -580,7 +659,7 @@ function Frame:_scan_step()
     end
     local socket = scan.socket
     local now = socket.gettime and socket.gettime() or os.time()
-    if now - scan.last_paint >= 1 then
+    if now - scan.last_paint >= (self:_light() and 2 or 1) then
         scan.last_paint = now
         self.scan_status = string.format(
             "標準走査中 %d/%d（%s/%d%s）",
@@ -588,9 +667,10 @@ function Frame:_scan_step()
             #scan.targets, scan.info.network,
             scan.info.prefix,
             scan.info.limited and "、広いため/24に限定" or "")
-        UIManager:setDirty(self, "full")
+        self:_dirty()
     end
-    UIManager:scheduleIn(0.05, function() self:_scan_step() end)
+    UIManager:scheduleIn(self:_light() and 0.15 or 0.05,
+        function() self:_scan_step() end)
 end
 
 function Frame:_finish_scan()
@@ -620,7 +700,7 @@ function Frame:_finish_scan()
     self.scan_status = string.format(
         "標準走査が終わった。観測 %d 件（新規 %d 件）。",
         self.snapshot and #self.snapshot.devices or 0, added)
-    UIManager:setDirty(self, "full")
+    self:_dirty()
 end
 
 --------------------------------------------------------------------------
@@ -648,7 +728,7 @@ function Frame:request_naming()
     local ok, socket = pcall(require, "socket")
     if not ok or not socket or not socket.udp then
         self.scan_status = "名前調査できない: socket不可"
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         return
     end
     self.naming = {
@@ -666,7 +746,7 @@ function Frame:_cancel_naming(silent)
     self.naming = nil
     if not silent then
         self.scan_status = "名前調査を中止した。"
-        UIManager:setDirty(self, "full")
+        self:_dirty()
     end
 end
 
@@ -692,7 +772,7 @@ function Frame:_naming_next_phase()
     if not udp then
         self:_cancel_naming(true)
         self.scan_status = "名前調査できない: UDP不可"
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         return
     end
     udp:settimeout(0)
@@ -719,9 +799,12 @@ function Frame:_naming_next_phase()
                 Core.build_netbios_query(i), d.ip, 137)
         end
     elseif phase.id == "mdns" then
-        for _, svc in ipairs({ "_services._dns-sd._udp",
-            "_http._tcp", "_smb._tcp", "_ipp._tcp",
-            "_airplay._tcp", "_googlecast._tcp" }) do
+        local services = self:_light()
+            and { "_services._dns-sd._udp", "_http._tcp" }
+            or { "_services._dns-sd._udp",
+                "_http._tcp", "_smb._tcp", "_ipp._tcp",
+                "_airplay._tcp", "_googlecast._tcp" }
+        for _, svc in ipairs(services) do
             self:_naming_send(udp, Core.build_dns_query(
                 0, svc .. ".local", 12,
                 { unicast_response = true }),
@@ -736,7 +819,7 @@ function Frame:_naming_next_phase()
     self.scan_status = string.format(
         "名前調査中: %s（%d/%d）…", phase.label,
         naming.phase, #NAMING_PHASES)
-    UIManager:setDirty(self, "full")
+    self:_dirty()
     UIManager:scheduleIn(0.1,
         function() self:_naming_step() end)
 end
@@ -797,7 +880,7 @@ function Frame:_naming_step()
         self:_naming_next_phase()
         return
     end
-    UIManager:scheduleIn(0.15,
+    UIManager:scheduleIn(self:_light() and 0.3 or 0.15,
         function() self:_naming_step() end)
 end
 
@@ -810,7 +893,9 @@ function Frame:_naming_fetch_ssdp_names()
         local queue = {}
         for ip, url in pairs(naming.ssdp_locations) do
             queue[#queue + 1] = { ip = ip, url = url }
-            if #queue >= 8 then break end
+            if #queue >= (self:_light() and 3 or 8) then
+                break
+            end
         end
         return queue
     end)()
@@ -820,7 +905,7 @@ function Frame:_naming_fetch_ssdp_names()
         return
     end
     self.scan_status = "名前調査中: SSDP機器名…"
-    UIManager:setDirty(self, "full")
+    self:_dirty()
     UIManager:scheduleIn(0.1, function()
         if not self.naming then return end
         local ok, body = pcall(function()
@@ -878,7 +963,7 @@ function Frame:_finish_naming()
         "名前調査が終わった。名前が分かった機器 %d 件、"
         .. "名前不明 %d 件（出典は機器詳細に表示）。",
         named, unknown)
-    UIManager:setDirty(self, "full")
+    self:_dirty()
 end
 
 --------------------------------------------------------------------------
@@ -917,7 +1002,7 @@ function Frame:_edit_label(device, field)
                   write_file(labels_path(),
                       Core.encode_labels(self.labels))
                   device[field] = text
-                  UIManager:setDirty(self, "full")
+                  self:_dirty()
               end },
         } },
     }
@@ -971,7 +1056,7 @@ function Frame:_paint_detail(bb, L)
     end)
     self:_action_button(bb, L, y, "機器一覧へ戻る", function()
         self.detail = nil
-        UIManager:setDirty(self, "full")
+        self:_dirty()
     end, false)
 end
 
@@ -1069,7 +1154,7 @@ function Frame:_paint_overview(bb, L)
     self:_action_button(bb, L, y, "再読み込み", function()
         self.status = "取得しています…"
         self.snapshot = nil
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         UIManager:scheduleIn(0.3,
             function() self:refresh_data() end)
     end, false, true)
@@ -1084,7 +1169,7 @@ function Frame:_paint_devices(bb, L)
             math.floor(32 * L.scale), false, DARK_GRAY)
         return
     end
-    local per_page = 6
+    local per_page = L.light and 5 or 6
     local pages = math.max(1,
         math.ceil(#snap.devices / per_page))
     if self.device_page > pages then
@@ -1126,7 +1211,7 @@ function Frame:_paint_devices(bb, L)
                 w = L.w - 2 * L.margin, h = row_h },
             action = function()
                 self.detail = device
-                UIManager:setDirty(self, "full")
+                self:_dirty()
             end,
         }
         y = y + row_h
@@ -1157,19 +1242,19 @@ function Frame:_paint_devices(bb, L)
         y = self:_half_buttons(bb, L, y, "前へ", function()
             if self.device_page > 1 then
                 self.device_page = self.device_page - 1
-                UIManager:setDirty(self, "full")
+                self:_dirty()
             end
         end, "次へ", function()
             if self.device_page < pages then
                 self.device_page = self.device_page + 1
-                UIManager:setDirty(self, "full")
+                self:_dirty()
             end
         end)
     end
     self:_action_button(bb, L, y, "再読み込み", function()
         self.status = "取得しています…"
         self.snapshot = nil
-        UIManager:setDirty(self, "full")
+        self:_dirty()
         UIManager:scheduleIn(0.3,
             function() self:refresh_data() end)
     end, false, true)
@@ -1189,7 +1274,7 @@ function Frame:_paint_export(bb, L)
         return function()
             if not self.snapshot then
                 self.status = "先に概要を取得してほしい。"
-                UIManager:setDirty(self, "full")
+                self:_dirty()
                 return
             end
             local written, dir_or_path =
@@ -1202,7 +1287,7 @@ function Frame:_paint_export(bb, L)
                 self.status = "保存できなかった: "
                     .. tostring(dir_or_path)
             end
-            UIManager:setDirty(self, "full")
+            self:_dirty()
         end
     end
     y = self:_action_button(bb, L, y, "エクスポート",
@@ -1226,6 +1311,23 @@ end
 function Frame:_paint_settings(bb, L)
     local y = self:_header(bb, L)
     y = self:_row(bb, L, y, "バージョン", "v" .. VERSION)
+    local setting_label = {
+        auto = "自動", on = "ON", off = "OFF",
+    }
+    y = self:_row(bb, L, y, "軽量モード",
+        (setting_label[self.light_setting] or "自動")
+        .. (L.light and "（有効）" or "（無効）"))
+    y = self:_action_button(bb, L, y, "軽量モード切替",
+        function()
+            local order = { auto = "on", on = "off",
+                off = "auto" }
+            self.light_setting =
+                order[self.light_setting] or "auto"
+            write_file(light_mode_path(),
+                self.light_setting .. "\n")
+            dimen_cache, dimen_cache_n = {}, 0
+            self:_dirty(true)
+        end, false, true)
     y = y + math.floor(16 * L.scale)
     y = self:_action_button(bb, L, y, "アップデート確認",
         function()
@@ -1237,7 +1339,9 @@ function Frame:_paint_settings(bb, L)
         "CSV・JSON・Markdownで保存する。",
         "DHCPサーバーとリース期限は",
         "この端末では取得できないため「不明」と",
-        "表示する。設定変更は行わず、Wi-Fiの",
+        "表示する。軽量モードは無印Kindle等の",
+        "低解像度端末向けで、自動では画面から",
+        "判定する。Wi-Fiの",
         "資格情報も読まない。",
     }
     for _, line in ipairs(notes) do

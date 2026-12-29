@@ -539,6 +539,29 @@ check("md name with source",
     md2:find("書斎のPi（ラベル）", 1, true) ~= nil)
 
 
+-- Light mode (Kindle Basic 7th gen class).
+eq("dpi basic", Core.estimate_dpi(600, 800), 167)
+eq("dpi pw3", Core.estimate_dpi(1072, 1448), 300)
+check("low res basic", Core.is_low_res(600, 800, nil))
+check("low res pw3 no", not Core.is_low_res(1072, 1448, nil))
+check("low res model", Core.is_low_res(1072, 1448, "Kindle Basic"))
+check("light auto basic", Core.light_mode("auto", 600, 800, nil))
+check("light auto pw3",
+    not Core.light_mode("auto", 1072, 1448, nil))
+check("light on pw3", Core.light_mode("on", 1072, 1448, nil))
+check("light off basic",
+    not Core.light_mode("off", 600, 800, nil))
+check("light junk auto", Core.light_mode("junk", 600, 800, nil))
+eq("font factor pw3", Core.font_factor(300), 1)
+check("font factor basic",
+    math.abs(Core.font_factor(167) - 300 / 167) < 0.001)
+eq("font factor cap", Core.font_factor(100), 1.8)
+eq("font factor nil", Core.font_factor(nil), 1)
+-- Physical text size on Basic: layout scale 600/1072 with the
+-- DPI factor restores ~the nominal point size.
+check("basic physical size restored",
+    math.abs((600 / 1072) * Core.font_factor(167) - 1) < 0.02)
+
 if failures > 0 then
     print(failures .. " failures")
     os.exit(1)
