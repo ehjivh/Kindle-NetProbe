@@ -103,10 +103,45 @@ local function collect_snapshot()
         "/etc/resolv.conf", "/var/run/resolv.conf" }) do
         resolv[path] = read_file(path)
     end
+    -- Older firmware (Kindle Basic 7th gen class) may lack `ip`
+    -- and `iw`, which left every field unknown on device
+    -- (2026-12-30). Fall back only when the primary route
+    -- produced nothing usable.
+    local ip_addr = run("ip addr")
+    local ifconfig = nil
+    if not (ip_addr and ip_addr:match("inet%s+%d")) then
+        ifconfig = run("ifconfig -a")
+    end
+    local iw_link = run("iw wlan0 link")
+    local wpa_status = run("wpa_cli status")
+    if not wpa_status then
+        wpa_status = run("wpa_cli -i wlan0 status")
+    end
+    local iwconfig = nil
+    local have_ssid = (iw_link and iw_link:match("SSID:"))
+        or (wpa_status and wpa_status:match("ssid="))
+    if not have_ssid then
+        iwconfig = run("iwconfig")
+    end
+    local sys_net = {}
+    local listing = run("ls /sys/class/net")
+    if listing then
+        for name in listing:gmatch("[%w_%-%.]+") do
+            sys_net[name] = {
+                mac = Core.trim(read_file(
+                    "/sys/class/net/" .. name .. "/address")),
+                operstate = Core.trim(read_file(
+                    "/sys/class/net/" .. name .. "/operstate")),
+            }
+        end
+    end
     return Core.build_snapshot{
-        ip_addr = run("ip addr"),
-        iw_link = run("iw wlan0 link"),
-        wpa_status = run("wpa_cli status"),
+        ip_addr = ip_addr,
+        ifconfig = ifconfig,
+        iw_link = iw_link,
+        iwconfig = iwconfig,
+        wpa_status = wpa_status,
+        sys_net = sys_net,
         arp = read_file("/proc/net/arp"),
         route = read_file("/proc/net/route"),
         resolv = resolv,
@@ -114,6 +149,8 @@ local function collect_snapshot()
             "lipc-get-prop -s com.lab126.wifid cmState"),
         lipc_signal = run(
             "lipc-get-prop -s com.lab126.wifid signalStrength"),
+        lipc_mac = run(
+            "lipc-get-prop -s com.lab126.wifid macAddress"),
         now_str = os.date("%Y-%m-%d %H:%M:%S"),
     }
 end
@@ -1121,14 +1158,18 @@ function Frame:_paint_overview(bb, L)
         return
     end
     local o = snap.overview
-    draw_fit(bb, "SSID: " .. (o.ssid or "Wi-Fi未接続"),
+    draw_fit(bb, "SSID: " .. (o.ssid
+        or (o.ipv4 and "不明（取得不可）" or "Wi-Fi未接続")),
         L.margin, y, L.w - 2 * L.margin,
         math.floor(40 * L.scale), true, BLACK)
     y = y + math.floor(88 * L.scale)
-    local state = o.lipc_state == "CONNECTED" and "接続中"
-        or (o.wpa_state == "COMPLETED" and "接続中"
+    local state = (o.lipc_state == "CONNECTED"
+            or o.wpa_state == "COMPLETED" or o.ssid)
+            and "接続中"
+        or (o.ipv4 and "接続中（SSID不明）"
             or (o.lipc_state or o.wpa_state or "不明"))
     y = self:_row(bb, L, y, "状態", state)
+    y = self:_row(bb, L, y, "インターフェース", o.interface)
     y = self:_row(bb, L, y, "BSSID", o.bssid)
     y = self:_row(bb, L, y, "この端末のIP",
         o.ipv4 and (o.ipv4 .. " /" .. tostring(o.prefix)) or nil)

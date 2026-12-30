@@ -562,6 +562,62 @@ eq("font factor nil", Core.font_factor(nil), 1)
 check("basic physical size restored",
     math.abs((600 / 1072) * Core.font_factor(167) - 1) < 0.02)
 
+-- Older-firmware fallbacks (Basic 7th gen: no ip / iw).
+local ifc = Core.parse_ifconfig(table.concat({
+    "lo        Link encap:Local Loopback",
+    "          inet addr:127.0.0.1  Mask:255.0.0.0",
+    "",
+    "wlan0     Link encap:Ethernet  HWaddr 02:11:22:33:44:55",
+    "          inet addr:192.168.1.50  Bcast:192.168.1.255"
+        .. "  Mask:255.255.255.0",
+}, "\n"))
+eq("ifconfig count", #ifc, 2)
+eq("ifconfig ip", ifc[2].ipv4, "192.168.1.50")
+eq("ifconfig prefix", ifc[2].prefix, 24)
+eq("ifconfig mac", ifc[2].mac, "02:11:22:33:44:55")
+local iwc = Core.parse_iwconfig(table.concat({
+    'wlan0     IEEE 802.11  ESSID:"example-net"',
+    "          Frequency:2.437 GHz  Access Point:"
+        .. " 02:aa:bb:cc:dd:ee",
+    "          Bit Rate=54 Mb/s   Signal level=-45 dBm",
+}, "\n"))
+eq("iwconfig ssid", iwc.ssid, "example-net")
+eq("iwconfig bssid", iwc.bssid, "02:aa:bb:cc:dd:ee")
+eq("iwconfig freq", iwc.freq_mhz, 2437)
+eq("iwconfig signal", iwc.signal_dbm, -45)
+local gw2, iface2 = Core.parse_default_route(table.concat({
+    "Iface Destination Gateway Flags RefCnt Use Metric Mask",
+    "wlan0 00000000 0101A8C0 0003 0 0 0 00000000",
+}, "\n"))
+eq("route gw", gw2, "192.168.1.1")
+eq("route iface", iface2, "wlan0")
+-- Snapshot built from fallbacks only (no ip/iw/wpa output).
+local snap_old = Core.build_snapshot{
+    ifconfig = table.concat({
+        "wlan0     Link encap:Ethernet  HWaddr 02:11:22:33:44:55",
+        "          inet addr:192.168.1.50"
+            .. "  Bcast:192.168.1.255  Mask:255.255.255.0",
+    }, "\n"),
+    iwconfig = 'wlan0 IEEE 802.11 ESSID:"example-net"',
+    route = "wlan0 00000000 0101A8C0 0003 0 0 0 00000000",
+    resolv = { ["/etc/resolv.conf"] = "nameserver 192.168.1.1" },
+    now_str = "2026-12-30 12:00:00",
+}
+eq("fallback ssid", snap_old.overview.ssid, "example-net")
+eq("fallback ip", snap_old.overview.ipv4, "192.168.1.50")
+eq("fallback subnet", snap_old.overview.subnet, "192.168.1.0/24")
+eq("fallback iface", snap_old.overview.interface, "wlan0")
+-- sys_net + lipc MAC fill in when nothing else reports them.
+local snap_sys = Core.build_snapshot{
+    sys_net = { wlan0 = { mac = "02:11:22:33:44:55",
+        operstate = "up" } },
+    lipc_mac = "02:66:77:88:99:aa",
+    now_str = "2026-12-30 12:00:00",
+}
+eq("sys mac", snap_sys.overview.mac, "02:11:22:33:44:55")
+eq("sys iface", snap_sys.overview.interface, "wlan0")
+
+
 if failures > 0 then
     print(failures .. " failures")
     os.exit(1)

@@ -12,7 +12,7 @@ file), so snapshots record them as unknown rather than guessing.
 
 local Core = {}
 
-Core.VERSION = "0.4.1"
+Core.VERSION = "0.4.2"
 
 --------------------------------------------------------------------------
 -- Small helpers (formerly in the Phase 0 probe module, removed in
@@ -152,6 +152,93 @@ function Core.parse_wpa_status(text)
         if k then out[k] = Core.trim(v) end
     end
     return out
+end
+
+-- Older firmware (Kindle Basic 7th gen class) may lack `ip` and
+-- `iw`; fall back to busybox ifconfig / iwconfig output and to
+-- /sys/class/net. Formats vary, so parse permissively.
+function Core.mask_to_prefix(mask)
+    if not Core.valid_ipv4(mask) then return nil end
+    local bits = 0
+    for part in mask:gmatch("%d+") do
+        local n = tonumber(part)
+        while n > 0 do
+            bits = bits + (n % 2)
+            n = math.floor(n / 2)
+        end
+    end
+    return bits
+end
+
+function Core.parse_ifconfig(text)
+    local ifaces, current = {}, nil
+    if type(text) ~= "string" then return ifaces end
+    for line in text:gmatch("[^\n]+") do
+        local name = line:match("^([%w_%-%.]+)%s+Link encap")
+            or line:match("^([%w_%-%.]+):%s+flags=")
+        if name then
+            current = { name = name }
+            ifaces[#ifaces + 1] = current
+        end
+        if current then
+            local mac = line:match("HWaddr%s+([%x:]+)")
+                or line:match("ether%s+([%x:]+)")
+            if mac then current.mac = mac:lower() end
+            local ip = line:match("inet addr:(%d+%.%d+%.%d+%.%d+)")
+                or line:match("inet%s+(%d+%.%d+%.%d+%.%d+)")
+            if ip and not current.ipv4 then
+                current.ipv4 = ip
+                local mask = line:match(
+                    "Mask:(%d+%.%d+%.%d+%.%d+)")
+                    or line:match(
+                        "netmask%s+(%d+%.%d+%.%d+%.%d+)")
+                current.prefix = Core.mask_to_prefix(mask)
+                current.broadcast = line:match(
+                    "Bcast:(%d+%.%d+%.%d+%.%d+)")
+                    or line:match(
+                        "broadcast%s+(%d+%.%d+%.%d+%.%d+)")
+            end
+        end
+    end
+    return ifaces
+end
+
+function Core.parse_iwconfig(text)
+    local out = {}
+    if type(text) ~= "string" then return out end
+    local ssid = text:match('ESSID:"([^"]*)"')
+    if ssid and ssid ~= "" then out.ssid = ssid end
+    local bssid = text:match("Access Point:%s+([%x:]+)")
+    if bssid and bssid ~= "00:00:00:00:00:00" then
+        out.bssid = bssid:lower()
+    end
+    local ghz = tonumber(text:match("Frequency:([%d%.]+)%s*GHz"))
+    if ghz then out.freq_mhz = math.floor(ghz * 1000 + 0.5) end
+    out.signal_dbm = tonumber(
+        text:match("Signal level[=:]%s*(-%d+)%s*dBm"))
+    out.tx_bitrate = Core.trim(
+        text:match("Bit Rate[=:]%s*([^%s]+%s*%S+/s)"))
+    return out
+end
+
+-- Default route with its interface name (first column).
+function Core.parse_default_route(text)
+    if type(text) ~= "string" then return nil, nil end
+    for line in text:gmatch("[^\n]+") do
+        local iface, dest, gw = line:match(
+            "^(%S+)%s+(%x+)%s+(%x+)")
+        if dest == "00000000" and gw and gw ~= "00000000"
+            and #gw == 8 then
+            local parts = {}
+            for i = 7, 1, -2 do
+                parts[#parts + 1] = tostring(
+                    tonumber(gw:sub(i, i + 1), 16))
+            end
+            local ip = table.concat(parts, ".")
+            if Core.valid_ipv4(ip) then return ip, iface end
+        end
+    end
+    return nil, nil
 end
 
 --------------------------------------------------------------------------
@@ -299,22 +386,62 @@ end
 function Core.build_snapshot(inputs)
     inputs = inputs or {}
     local ifaces = Core.parse_ip_addr(inputs.ip_addr)
-    local wlan = nil
-    for _, iface in ipairs(ifaces) do
-        if iface.name == "wlan0" then wlan = iface end
+    local by_name = {}
+    for _, iface in ipairs(ifaces) do by_name[iface.name] = iface end
+    local function merge_iface(extra)
+        local cur = by_name[extra.name]
+        if not cur then
+            cur = { name = extra.name }
+            ifaces[#ifaces + 1] = cur
+            by_name[extra.name] = cur
+        end
+        for _, k in ipairs({ "ipv4", "prefix", "mac",
+            "broadcast", "operstate" }) do
+            if cur[k] == nil and extra[k] ~= nil then
+                cur[k] = extra[k]
+            end
+        end
     end
-    if not wlan then
+    for _, iface in ipairs(
+        Core.parse_ifconfig(inputs.ifconfig)) do
+        merge_iface(iface)
+    end
+    if type(inputs.sys_net) == "table" then
+        for name, info in pairs(inputs.sys_net) do
+            if type(info) == "table" then
+                merge_iface{ name = name, mac = info.mac,
+                    operstate = info.operstate }
+            end
+        end
+    end
+    local gateway, route_iface =
+        Core.parse_default_route(inputs.route)
+    local wlan = route_iface and by_name[route_iface] or nil
+    if not (wlan and wlan.ipv4) then
         for _, iface in ipairs(ifaces) do
-            if iface.ipv4 and iface.ipv4 ~= "127.0.0.1" then
+            if iface.name == "wlan0" and iface.ipv4 then
                 wlan = iface
                 break
             end
         end
     end
-    wlan = wlan or {}
+    if not (wlan and wlan.ipv4) then
+        for _, iface in ipairs(ifaces) do
+            if iface.ipv4 and iface.ipv4 ~= "127.0.0.1"
+                and iface.name ~= "lo" then
+                wlan = iface
+                break
+            end
+        end
+    end
+    wlan = wlan or by_name["wlan0"] or {}
+    if not wlan.mac and type(inputs.lipc_mac) == "string" then
+        local mac = inputs.lipc_mac:match("([%x][%x:]+[%x])")
+        if mac and #mac == 17 then wlan.mac = mac:lower() end
+    end
     local iw = Core.parse_iw_link(inputs.iw_link)
+    local iwc = Core.parse_iwconfig(inputs.iwconfig)
     local wpa = Core.parse_wpa_status(inputs.wpa_status)
-    local gateway = Core.parse_gateway_from_proc_route(inputs.route)
     local dns, dns_sources = {}, {}
     for _, path in ipairs({ "/tmp/resolv.conf",
         "/etc/resolv.conf", "/var/run/resolv.conf" }) do
@@ -369,13 +496,13 @@ function Core.build_snapshot(inputs)
             gateway = gateway,
             dns = dns,
             dns_sources = dns_sources,
-            ssid = iw.ssid or wpa.ssid,
-            bssid = iw.bssid or wpa.bssid,
+            ssid = iw.ssid or wpa.ssid or iwc.ssid,
+            bssid = iw.bssid or wpa.bssid or iwc.bssid,
             freq_mhz = iw.freq_mhz
-                or tonumber(wpa.freq or ""),
-            signal_dbm = iw.signal_dbm,
+                or tonumber(wpa.freq or "") or iwc.freq_mhz,
+            signal_dbm = iw.signal_dbm or iwc.signal_dbm,
             signal_lipc = Core.trim(inputs.lipc_signal),
-            tx_bitrate = iw.tx_bitrate,
+            tx_bitrate = iw.tx_bitrate or iwc.tx_bitrate,
             wpa_state = wpa.wpa_state,
             key_mgmt = wpa.key_mgmt,
             lipc_state = Core.trim(inputs.lipc_state),
